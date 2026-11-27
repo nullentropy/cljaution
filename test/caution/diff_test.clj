@@ -193,8 +193,8 @@
     ;; A pick is a session-level event - node id 0, like resize. The unknown
     ;; id must be ignored. Events are FIFO on the session thread, so once the
     ;; second one arrives we know the first was a no-op.
-    (session/receive! sess (json/write-str {"t" "ev" "id" 0 "ev" "menu" "value" 99 "seq" 1}))
-    (session/receive! sess (json/write-str {"t" "ev" "id" 0 "ev" "menu" "value" 2 "seq" 1}))
+    (session/receive! sess nil (json/write-str {"t" "ev" "id" 0 "ev" "menu" "value" 99 "seq" 1}))
+    (session/receive! sess nil (json/write-str {"t" "ev" "id" 0 "ev" "menu" "value" 2 "seq" 1}))
     (let [deadline (+ (System/currentTimeMillis) 3000)]
       (while (and (empty? (:picked (session/state sess)))
                   (< (System/currentTimeMillis) deadline))

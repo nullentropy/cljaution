@@ -27,8 +27,19 @@
   (into {}
         (comp (remove str/blank?)
               (map #(str/split % #"=" 2))
-              (map (fn [[k v]] [k (some-> v (java.net.URLDecoder/decode "UTF-8"))])))
+              (keep (fn [[k v]]
+                      (try [k (some-> v (java.net.URLDecoder/decode "UTF-8"))]
+                           (catch IllegalArgumentException _ nil)))))
         (str/split (or (:query-string req) "") #"&")))
+
+(defn resume-instance
+  "The instance a reconnecting client's session belongs to, from the resume
+  token in its request, or nil. A load balancer can route on it so a resume
+  reaches the process that holds the session"
+  [req]
+  (let [token (get (query-params req) "resume")
+        i (some-> token (str/index-of "."))]
+    (when (and i (pos? i)) (subs token 0 i))))
 
 (defn- num-param [params k]
   (try (some-> (get params k) Double/parseDouble) (catch Exception _ nil)))
@@ -119,7 +130,7 @@
                 (hk/close ch))}))
 
 (defn- ws-handler [{:keys [view init authorize allowed-origins on-mount on-close
-                           resume-grace-ms]} req]
+                           resume-grace-ms instance max-drop-bytes]} req]
   (if-not (same-origin? req allowed-origins)
     {:status 403 :body "forbidden"}
     (let [identity (try (when authorize (authorize req))
@@ -142,13 +153,15 @@
                       (sess/new-session {:view view :init init :identity identity
                                          :request req :vw vw :vh vh
                                          :on-mount on-mount :on-close on-close
-                                         :resume-grace-ms resume-grace-ms})))]
+                                         :resume-grace-ms resume-grace-ms
+                                         :instance instance
+                                         :max-drop-bytes max-drop-bytes})))]
           (hk/as-channel req
             {:on-open    (fn [ch]
                            (println (format "caution: session %d connected (%s)"
                                             (:sid @s) (:remote-addr req)))
                            (sess/open! s ch client-seq))
-             :on-receive (fn [_ch msg] (sess/receive! s msg))
+             :on-receive (fn [ch msg] (sess/receive! s ch msg))
              :on-close   (fn [ch _status] (sess/close! s ch))}))))))
 
 ;; -- routing ------------------------------------------------------------------------
@@ -191,8 +204,8 @@
   Returns a zero-arg fn that stops the server."
   [{:keys [port app-js] :or {port 8787 app-js "../caution/dist/app.js"} :as opts}]
   (let [opts (assoc opts :app-js app-js)
-        ;; :max-ws caps client frames. Events are small, and anything near 1MB
-        ;; is a bug or an attack, and must not balloon server memory.
+        ;; :max-ws is http-kit's per-frame size limit. A file drop chunk is
+        ;; about 512KB of base64
         stop (hk/run-server (make-handler opts)
                             {:port port :legacy-return-value? false
                              :max-ws (* 1024 1024)})]

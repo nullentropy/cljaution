@@ -60,7 +60,8 @@
         focus (some->> (:focus-key m) (key-id (:tree m)))]
     (when debug? (log (format "session %d -> mount" (:sid m))))
     (when (send-json! sess (cond-> {"t" "mount" "seq" (:seq m) "sid" (:token m)
-                              "root" (w/->wire (:tree m))}
+                              "root" (w/->wire (:tree m))
+                              "fileCap" (:max-drop-bytes m)}
                        focus         (assoc "focus" focus)
                        (:theme m)    (assoc "theme" (:theme m))
                        (:metrics m)  (assoc "metrics" (:metrics m))
@@ -71,11 +72,13 @@
                        (:motion m)   (assoc "motion" (name (:motion m)))
                        (seq (:cookies m)) (assoc "cookies" (:cookies m))
                        (:keys m)     (assoc "keys" (:keys m))
-                       (or (:preloads m) (:sound-preloads m))
+                       (:font-roles m) (assoc "fonts" (:font-roles m))
+                       (or (:preloads m) (:sound-preloads m) (:fonts m))
                        (assoc "resources"
                               (cond-> {}
                                 (:preloads m)       (assoc "images" (:preloads m))
-                                (:sound-preloads m) (assoc "sounds" (:sound-preloads m))))))
+                                (:sound-preloads m) (assoc "sounds" (:sound-preloads m))
+                                (:fonts m)          (assoc "fonts" (:fonts m))))))
       (drop-sent-cookies! sess (count (:cookies m))))))
 
 (defn- send-ops! [sess ops]
@@ -127,8 +130,8 @@
 
 (defn- render! [sess]
   (let [{:keys [view !state tree next-id overlays]} @sess
-        [state] (swap-vals! !state dissoc :caution.core/cmds)
-        cmds (:caution.core/cmds state)
+        [state] (swap-vals! !state #(if (map? %) (dissoc % :caution.core/cmds) %))
+        cmds (when (map? state) (:caution.core/cmds state))
         app (w/normalize (view state sess))
         ;; Session-managed overlays (crash dialogs) ride along as extra root
         ;; children so the diff treats them like any other node.
@@ -177,9 +180,11 @@
   [sess] @(:!state @sess))
 
 (defn swap-state!
-  "Apply f to the session's state"
+  "Queue f onto the session's state. It applies on the session's own thread
+  after the event handler or render running there, so the new state shows up
+  after this returns"
   [sess f & args]
-  (apply swap! (:!state @sess) f args)
+  (post! sess "swap-state" (fn [] (apply swap! (:!state @sess) f args)))
   nil)
 
 (defn set-theme!
@@ -261,6 +266,32 @@
       (send-ops! sess [{"op" "resource" "images" fresh}])))
   nil)
 
+(defn add-font!
+  "Register font files under a family name, by URL or data: URI. The client
+  loads them and text set in that family uses them"
+  [sess family & srcs]
+  (let [known (set (some #(when (= family (get % "family")) (get % "srcs")) (:fonts @sess)))
+        fresh (vec (distinct (remove known srcs)))]
+    (when (seq fresh)
+      (swap! sess update :fonts
+             (fn [fs]
+               (let [fs (vec fs)
+                     i (first (keep-indexed #(when (= family (get %2 "family")) %1) fs))]
+                 (if i
+                   (update-in fs [i "srcs"] into fresh)
+                   (conj fs {"family" family "srcs" fresh})))))
+      (send-ops! sess [{"op" "resource" "fonts" [{"family" family "srcs" fresh}]}])))
+  nil)
+
+(defn set-fonts!
+  "Choose the families for UI text and monospace text, and the families tried
+  in order for characters those lack"
+  [sess ui mono & fallback]
+  (let [roles {"ui" ui "mono" mono "fallback" (vec fallback)}]
+    (swap! sess assoc :font-roles roles)
+    (send-ops! sess [(assoc roles "op" "fonts")]))
+  nil)
+
 (defn set-sounds!
   "Set the gesture table: token -> WAV source, fired by the client at the
   moment of the gesture. Tokens are press, toggle, select, open, close and
@@ -335,6 +366,10 @@
   (swap! sess assoc :fullscreen-handler f)
   nil)
 
+(defn fullscreen?
+  "Whether the window is in the system's own fullscreen, as last reported"
+  [sess] (boolean (:fullscreen @sess)))
+
 (defn set-focus!
   "Handle the client window gaining and losing focus, where f is
   (fn [state focused?]). A hidden browser tab counts as unfocused"
@@ -345,6 +380,46 @@
 (defn focused?
   "Last known client window focus, true until the client says otherwise"
   [sess] (not (:unfocused @sess false)))
+
+(defn set-visible!
+  "Handle the native window becoming visible or hidden (another space, under
+  other windows, minimized), where f is (fn [state visible?])"
+  [sess f]
+  (swap! sess assoc :visible-handler f)
+  nil)
+
+(defn visible?
+  "Last known window visibility, true until the client says otherwise"
+  [sess] (not (:hidden @sess false)))
+
+(defn set-file-drop!
+  "Handle files dropped onto the window, where f is (fn [state files x y]).
+  files are {:name :type :data} with :data a byte array, and x, y the drop
+  point in logical px. f runs once per drop, after every byte has arrived"
+  [sess f]
+  (swap! sess assoc :file-drop-handler f)
+  nil)
+
+(defn set-file-drag!
+  "Handle a file drag entering and leaving the window, where f is
+  (fn [state over?]). over? is false again when the drop lands"
+  [sess f]
+  (swap! sess assoc :file-drag-handler f)
+  nil)
+
+(defn save-file!
+  "Hand the client a file to save: the browser downloads it, the native
+  terminal writes it to the Downloads folder"
+  [sess name ^bytes data]
+  (send-ops! sess [{"op" "save" "name" name
+                    "data" (.encodeToString (java.util.Base64/getEncoder) data)}])
+  nil)
+
+(defn write-clipboard!
+  "Put text on the client's clipboard"
+  [sess text]
+  (send-ops! sess [{"op" "clipboard" "text" text}])
+  nil)
 
 (defn set-menu!
   "Replace the session's menu bar (a vector of menu maps; see
@@ -399,7 +474,53 @@
       [:button {:label "Dismiss" :on-click dismiss
                 :anchors {:right 20 :bottom 16}}]])))
 
+(def ^:private max-drop-files 1024)
+
+(defn- num-or-0 [x] (if (number? x) x 0))
+
+(defn- drop-start [v max-bytes]
+  (let [raw (get v "files")]
+    (when (and (sequential? raw) (seq raw) (<= (count raw) max-drop-files))
+      (when-let [files (reduce (fn [[total files] f]
+                                 (let [size (when (map? f) (get f "size"))]
+                                   (if (and (number? size) (<= 0 size max-bytes)
+                                            (<= (+ total size) max-bytes))
+                                     [(+ total size)
+                                      (conj files {:name (str (get f "name" ""))
+                                                   :type (str (get f "type" ""))
+                                                   :size (long size)
+                                                   :buf (java.io.ByteArrayOutputStream.)})]
+                                     (reduced nil))))
+                               [0 []]
+                               raw)]
+        {:x (num-or-0 (get v "x")) :y (num-or-0 (get v "y")) :files (second files)}))))
+
+(defn apply-drop
+  "One filedrop phase against the drop being assembled. Returns
+  [next-drop done], where done is {:files :x :y} once every byte of a drop
+  has arrived. Anything malformed or over the cap discards the drop"
+  [d v max-bytes]
+  (case (get v "p")
+    "start" [(drop-start v max-bytes) nil]
+    "data" (let [i (get v "f")
+                 f (when (and d (integer? i) (< -1 i (count (:files d)))) (nth (:files d) i))
+                 b (try (.decode (java.util.Base64/getDecoder) (str (get v "b")))
+                        (catch IllegalArgumentException _ nil))]
+             (if (and f b (<= (+ (.size ^java.io.ByteArrayOutputStream (:buf f)) (alength ^bytes b))
+                              (:size f)))
+               (do (.write ^java.io.ByteArrayOutputStream (:buf f) ^bytes b) [d nil])
+               [nil nil]))
+    "end" (if (and d (every? #(= (:size %) (.size ^java.io.ByteArrayOutputStream (:buf %))) (:files d)))
+            [nil {:x (:x d) :y (:y d)
+                  :files (mapv (fn [f] {:name (:name f) :type (:type f)
+                                        :data (.toByteArray ^java.io.ByteArrayOutputStream (:buf f))})
+                               (:files d))}]
+            [nil nil])
+    [d nil]))
+
 ;; -- event dispatch --------------------------------------------------------------
+
+(defrecord PassTab [state])
 
 (def ^:private echo-props
   "Events whose new value the client already shows: sync our copy of the tree
@@ -414,6 +535,7 @@
                             {"selectedKey" (get v "key")}
                             {"selected" v}))
    "split-resize" (fn [v] {"pos" v})
+   "tab"          (fn [v] {"value" (get v "value")})
    "sort"         (fn [v] {"sortKey" (get v "key")
                            "sortDir" (if (get v "asc") "asc" "desc")})})
 
@@ -450,6 +572,18 @@
                      (when-let [h (:focus-handler @sess)]
                        (swap! (:!state @sess)
                               (fn [s] (or (h s (boolean value)) s)))))
+        "visible" (do (swap! sess assoc :hidden (not value))
+                      (when-let [h (:visible-handler @sess)]
+                        (swap! (:!state @sess)
+                               (fn [s] (or (h s (boolean value)) s)))))
+        "filedrag" (when-let [h (:file-drag-handler @sess)]
+                     (swap! (:!state @sess) (fn [s] (or (h s (boolean value)) s))))
+        "filedrop" (when (map? value)
+                     (let [[d done] (apply-drop (:drop @sess) value (:max-drop-bytes @sess))]
+                       (swap! sess assoc :drop d)
+                       (when-let [h (and done (:file-drop-handler @sess))]
+                         (swap! (:!state @sess)
+                                (fn [s] (or (h s (:files done) (:x done) (:y done)) s))))))
         nil)
 
       :else
@@ -467,9 +601,22 @@
             (when w
               (swap! sess assoc-in [:rows-cache id] w)
               (send-ops! sess [(rows-op id start false w)])))
-          (when-let [h (get (:handlers node) ev)]
-            (swap! (:!state @sess)
-                   (fn [s] (or (invoke-handler h s value) s)))))))))
+          (when-let [h (and (or (not= ev "grid-size")
+                                 (and (map? value)
+                                      (every? #(let [n (get value %)] (and (number? n) (pos? n)))
+                                              ["cols" "rows"])))
+                             (get (:handlers node) ev))]
+            (let [value (if (and (= ev "pick") (map? value))
+                          (assoc value "target" (:key (get (:index @sess) (get value "target"))))
+                          value)
+                  passed (atom false)]
+              (swap! (:!state @sess)
+                     (fn [s] (let [s' (or (invoke-handler h s value) s)]
+                               (reset! passed (instance? PassTab s'))
+                               (if (instance? PassTab s') (:state s') s'))))
+              (when (and (= ev "tab") @passed)
+                (send-ops! sess [{"op" "cmd" "id" id "cmd" "tabout"
+                                  "value" (if (get value "shift") "-1" "1")}])))))))))
 
 ;; -- lifecycle ---------------------------------------------------------------------
 
@@ -480,6 +627,7 @@
   was away"
   [sess ch client-seq]
   (swap! sess assoc :channel ch :closed false)
+  (post! sess "drop reset" (fn [] (swap! sess assoc :drop nil)))
   (post! sess "mount"
          (fn []
            (cond
@@ -513,6 +661,7 @@
 (defn close! [sess ch]
   (when (= ch (:channel @sess))
     (swap! sess assoc :channel nil :closed true)
+    (post! sess "drop reset" (fn [] (swap! sess assoc :drop nil)))
     (log (format "session %d disconnected - resumable for %dms"
                  (:sid @sess) (:grace-ms @sess)))
     (.schedule timer ^Runnable (fn [] (expire! sess))
@@ -531,10 +680,15 @@
     nil))
 
 (defn new-session
-  [{:keys [view init identity request vw vh on-mount on-close resume-grace-ms]}]
+  [{:keys [view init identity request vw vh on-mount on-close resume-grace-ms
+           instance max-drop-bytes]}]
   (let [!state (atom (if (fn? init) (init) (or init {})))
         sess (atom {:sid      (swap! sid-counter inc)
-                    :token    (str (java.util.UUID/randomUUID))
+                    :token    (cond->> (str (java.util.UUID/randomUUID))
+                                (seq instance) (str instance "."))
+                    :max-drop-bytes (if (and max-drop-bytes (not (zero? max-drop-bytes)))
+                                      max-drop-bytes
+                                      (* 32 1024 1024))
                     :view     view
                     :!state   !state
                     :identity identity
@@ -580,14 +734,28 @@
     (swap! sess assoc :ev-tokens (if ok? (dec tokens) tokens) :ev-last now)
     ok?))
 
-(defn receive! [sess raw]
-  (let [msg (json/read-str raw)]
+(defn receive! [sess ch raw]
+  (let [msg (json/read-str raw)
+        ev (get msg "ev")]
     (when (= "ev" (get msg "t"))
-      (if (allow-event? sess)
-        (post! sess (str "event " (get msg "ev"))
-               (fn [] (dispatch! sess msg)))
-        (log (format "session %d event flood - dropping %s"
-                     (:sid @sess) (get msg "ev")))))))
+      (cond
+        (= "filedrop" ev)
+        (let [n (count raw)
+              limit (+ (quot (* 4 (:max-drop-bytes @sess 0)) 3) (* 1024 1024))]
+          (when (and (= ch (:channel @sess))
+                     (<= (+ n (:drop-queued @sess 0)) limit))
+            (swap! sess update :drop-queued (fnil + 0) n)
+            (post! sess "event filedrop"
+                   (fn []
+                     (swap! sess update :drop-queued - n)
+                     (when (= ch (:channel @sess))
+                       (dispatch! sess msg))))))
+
+        (allow-event? sess)
+        (post! sess (str "event " ev) (fn [] (dispatch! sess msg)))
+
+        :else
+        (log (format "session %d event flood - dropping %s" (:sid @sess) ev))))))
 
 (defn resumable?
   "A resume token only re-adopts a session minted for the same identity."

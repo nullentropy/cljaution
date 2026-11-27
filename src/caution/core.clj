@@ -21,6 +21,9 @@
              session whose identity matches.
     :resume-grace-ms how long a disconnected session waits for its client
              (default 60000)
+    :instance names this process in every session token, so a load
+             balancer can send a resume back to it (see resume-instance)
+    :max-drop-bytes the most a file drop may carry in total (default 32MB)
     :allowed-origins  vector of allowed Origins (default: same-origin only,
              \"*\" for dev)
     :on-mount (fn [session]) - after a session is created (start tickers here)
@@ -31,7 +34,9 @@
   server/serve)
 
 (def state        "Current app state." session/state)
-(def swap-state!  "Apply f to session state; re-renders and patches the client."
+(def swap-state!  "Queue f onto session state; it applies on the session's thread,
+  then re-renders and patches the client. Read the result in the next render or
+  handler, not right after the call."
   session/swap-state!)
 (def set-theme!   "Push design tokens: a map of token name -> color string."
   session/set-theme!)
@@ -77,6 +82,31 @@
   session/set-focus!)
 (def focused?     "Last known window focus, true until the client says otherwise."
   session/focused?)
+(def fullscreen?  "Whether the window is in system fullscreen, as last reported."
+  session/fullscreen?)
+(def add-font!    "Register font files under a family: (add-font! s \"Inter\" \"/fonts/Inter.ttf\")."
+  session/add-font!)
+(def set-fonts!   "Pick the UI and mono families and the fallbacks tried in order:
+  (set-fonts! s \"Inter\" \"JetBrains Mono\" \"Noto Sans\")."
+  session/set-fonts!)
+(def set-visible! "Handle the native window becoming visible or hidden: (fn [state visible?])."
+  session/set-visible!)
+(def visible?     "Last known window visibility, true until the client says otherwise."
+  session/visible?)
+(def set-file-drop! "Handle files dropped onto the window: (fn [state files x y]),
+  files being {:name :type :data} with :data a byte array. Runs once per drop,
+  after every byte has arrived. A drop over :max-drop-bytes is skipped by the
+  client, and one cut off by a disconnect delivers nothing."
+  session/set-file-drop!)
+(def set-file-drag! "Handle a file drag entering and leaving the window: (fn [state over?])."
+  session/set-file-drag!)
+(def save-file!   "Hand the client a file to save: (save-file! s \"report.csv\" bytes).
+  The browser downloads it and the native terminal writes it to Downloads."
+  session/save-file!)
+(def write-clipboard! "Put text on the client's clipboard." session/write-clipboard!)
+(def resume-instance "The :instance a reconnecting client's session belongs to,
+  from a ring request, or nil. Route on it to keep resumes sticky."
+  server/resume-instance)
 (def preload!     "Warm client resource caches (images) ahead of first use."
   session/preload!)
 (def preload-sounds! "Decode WAV sources on the client ahead of their first play!."
@@ -129,6 +159,12 @@
   "Scroll the node keyed k into view without taking focus."
   [state k]
   (queue-cmd state k "reveal"))
+
+(defn pass-tab
+  "Return this from an :on-tab handler to let focus move on, as Tab or
+  Shift+Tab would without the handler"
+  [state]
+  (session/->PassTab state))
 
 (defn clear-value
   "Force-clear a text field even while the user is editing it.

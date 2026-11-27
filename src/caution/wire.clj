@@ -14,7 +14,21 @@
    :on-row-activate "row-activate"
    :on-cell-activate "cell-activate"
    :on-split-resize "split-resize"
-   :on-context      "context"})
+   :on-context      "context"
+   :on-nav          "nav"
+   :on-term-input   "term-input"
+   :on-term-mouse   "term-mouse"
+   :on-grid-size    "grid-size"
+   :on-span-click   "span-click"
+   :on-col-resize   "col-resize"
+   :on-tab          "tab"
+   :on-pick         "pick"
+   :on-drag-to      "drag"
+   :on-drop         "drop"
+   :on-wheel        "wheel"
+   :on-right-pick   "rpick"
+   :on-right-drag-to "rdrag"
+   :on-right-drop   "rdrop"})
 
 (defn kebab->camel
   [s]
@@ -61,6 +75,25 @@
     (assoc props "anchors" fill-anchors)
     props))
 
+(defn- selection-context
+  "Selection menu items -> [wire-items handler]. Items are
+  {:title _ :on-pick (fn [state start end])} or {:sep true}, numbered 1.. in
+  order like menu items, and the client sends back the id with the selection's
+  start and end"
+  [items]
+  (let [[specs picks] (reduce (fn [[specs picks] {:keys [title sep on-pick]}]
+                                (if sep
+                                  [(conj specs {"sep" true}) picks]
+                                  (let [id (inc (count picks))]
+                                    [(conj specs {"id" id "title" title}) (conj picks on-pick)])))
+                              [[] []]
+                              items)]
+    [specs
+     (fn [state v]
+       (let [id (get v "id")
+             f (when (and (integer? id) (<= 1 id (count picks))) (nth picks (dec id)))]
+         (if f (f state (get v "start") (get v "end")) state)))]))
+
 (declare normalize)
 
 (defn- normalize-kids [kids]
@@ -81,7 +114,10 @@
     (let [[tag & more] form
           attrs (if (map? (first more)) (first more) {})
           kids  (if (map? (first more)) (rest more) more)
-          [props handlers rows k] (split-props attrs)
+          [sel-specs sel-handler] (some-> (:selection-context attrs) selection-context)
+          [props handlers rows k] (split-props (dissoc attrs :selection-context))
+          props (cond-> props sel-specs (assoc "selectionContext" sel-specs))
+          handlers (cond-> handlers sel-handler (assoc "selection-context" sel-handler))
           alias (tag-aliases tag)
           type  (or (:type alias) (name tag))
           props (type-defaults type (merge (:props alias) props))
