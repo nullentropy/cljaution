@@ -72,8 +72,7 @@
   session and mount." session/close-session!)
 (def host-page    "Ring handler for the terminal's host page, for a custom \"/\" route."
   server/host-page-handler)
-(def set-keys!    "Register session-wide shortcuts: [{:key \"cmd+j\" :handler f} ...]."
-  session/set-keys!)
+(def set-shortcuts! session/set-shortcuts!)
 (def set-aux!     "Handle mouse buttons 4 (back) and 5 (forward): (fn [state button])."
   session/set-aux!)
 (def set-fullscreen! "Handle entering/leaving system fullscreen: (fn [state on?])."
@@ -144,8 +143,11 @@
   redefining helpers."
   session/rerender-all!)
 
-(defn- queue-cmd [state k cmd]
-  (update state ::cmds (fnil conj []) {:k k :cmd cmd}))
+(defn- queue-cmd
+  ([state k cmd]
+   (update state ::cmds (fnil conj []) {:k k :cmd cmd}))
+  ([state k cmd value]
+   (update state ::cmds (fnil conj []) {:k k :cmd cmd :value value})))
 
 (defn focus
   "Ask the client to focus (and reveal) the node keyed k: its :key, or its
@@ -179,6 +181,17 @@
   [state k]
   (queue-cmd state k "value"))
 
+(defn set-clock
+  [state k seconds]
+  (when-not (and (number? seconds) (Double/isFinite (double seconds)))
+    (throw (ex-info "caution: a shader clock is set to a finite number of seconds"
+                    {:key k :seconds seconds})))
+  (queue-cmd state k "clock" (str (double seconds))))
+
+(defn ask-clock
+  [state k]
+  (queue-cmd state k "clock"))
+
 ;; -- trees -----------------------------------------------------------------------
 ;;
 ;; A :tree node is the table in tree mode: same columns, same virtualized
@@ -191,29 +204,39 @@
 ;;           :on-toggle (fn [s v] (update s :open c/toggle-member (get v "key")))
 ;;           :on-row-select (fn [s v] (assoc s :picked (get v "key")))}]
 
-(defn- tree-flatten [items expanded depth]
-  (into []
-        (mapcat (fn [{:keys [key cells kids]}]
-                  (let [open? (and (contains? expanded key) (seq kids))]
-                    (cons {:cells cells
-                           :meta (cond-> {:key key :d depth}
-                                   (seq kids) (assoc :k true)
-                                   open? (assoc :x true))}
-                          (when open? (tree-flatten kids expanded (inc depth)))))))
-        items))
+(defn- walk-rows
+  [items expanded depth ^longs at start end out]
+  (let [start (long start)
+        end (long end)]
+    (reduce (fn [out {:keys [key cells kids]}]
+              (let [row (aget at 0)]
+                (if (< end row)
+                  (reduced out)
+                  (let [open? (and (seq kids) (contains? expanded key))]
+                    (aset at 0 (inc row))
+                    (cond-> (if (<= start row)
+                              (conj! out {:cells cells
+                                          :meta (cond-> {:key key :d depth}
+                                                  (seq kids) (assoc :k true)
+                                                  open? (assoc :x true))})
+                              out)
+                      open? (as-> out (walk-rows kids expanded (inc depth) at start end out)))))))
+            out
+            items)))
 
 (defn tree-rows
   "The [start, end] window of a tree's visible rows, for a :tree node's
   :rows fn. items are {:key _ :cells [..] :kids [..]}; expanded is a set of
   open keys."
   [items expanded start end]
-  (let [flat (tree-flatten items expanded 0)]
-    (subvec flat (min start (count flat)) (min (inc end) (count flat)))))
+  (persistent! (walk-rows items expanded 0 (long-array 1) start end (transient []))))
 
 (defn tree-row-count
   "How many rows the tree shows with this expanded set - the :row-count prop."
   [items expanded]
-  (count (tree-flatten items expanded 0)))
+  (let [at (long-array 1)]
+    (walk-rows items expanded 0 at Long/MAX_VALUE Long/MAX_VALUE nil)
+    (aget at 0)))
 
 (defn toggle-member
   "Set helper for :on-toggle handlers: flip k's membership."

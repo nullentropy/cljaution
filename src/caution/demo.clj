@@ -24,12 +24,14 @@
           :email (str (.toLowerCase f) "." (.toLowerCase l) i "@example.com")
           :role (nth roles (mod (* i 7) (count roles)))})))
 
-(def ^:private sorted-employees
-  (memoize
-   (fn [k asc]
-     (let [kw (keyword (or k "id"))
-           v  (vec (sort-by kw employees))]
-       (if asc v (vec (rseq v)))))))
+(def ^:private employees-by
+  (into {} (for [column ["id" "name" "email" "role"]]
+             [column (delay (vec (sort-by (keyword column) employees)))])))
+
+(defn- employee-at
+  [column asc i]
+  (let [rows @(get employees-by column (employees-by "id"))]
+    (nth rows (if asc i (- (count rows) i 1)) nil)))
 
 (def themes
   {"Midnight" {"bg" "#16181d" "ink" "#e8eaf0" "inkDim" "#9aa3b2" "inkFaint" "#6b7280"
@@ -140,39 +142,39 @@ vec4 effect(vec2 uv) {
   [:panel {:frame [x 14 12 12] :bg color :radius 6}])
 
 (defn- dim [text]
-  [:label {:text text :size 13 :color "$inkDim"}])
+  [:label {:text text :font-size 13 :color "$inkDim"}])
 
 (defn- window
   [{:keys [count auto prefix mirror] :as state} session]
-  [:panel {:bg "$panel" :radius 12 :border-color "$edge" :border-width 1
+  [:panel {:bg "$panel" :radius 12 :border {:color "$edge" :width 1}
            :shadow {:blur 32 :dx 0 :dy 14 :color "#00000080"}}
-   [:dock {:anchors {:left 0 :right 0 :top 0 :bottom 0}}
+   [:dock {:anchor {:left 0 :right 0 :top 0 :bottom 0}}
     [:panel {:dock "top" :height 40 :bg "$titlebar" :radius {:tl 12 :tr 12 :br 0 :bl 0}}
      (dot 16 "#ff5f57") (dot 36 "#febc2e") (dot 56 "#28c840")
-     [:label {:text "Server Counter" :size 13 :weight 600 :color "$inkDim"
-              :anchors {:center-x 0 :center-y 0}}]]
+     [:label {:text "Server Counter" :font-size 13 :weight 600 :color "$inkDim"
+              :anchor {:center-x 0 :center-y 0}}]]
     [:panel {:dock "top" :height 1 :bg "$edge"}]
     [:panel {:dock "bottom" :height 64}
-     [:hstack {:spacing 8 :anchors {:left 20 :bottom 20}}
+     [:hstack {:gap 8 :anchor {:left 20 :bottom 20}}
       [:button {:label "−" :on-click (bump -1)}]
       [:button {:label "+" :primary true :on-click (bump 1)}]
       [:button {:label "Add row" :on-click add-row}]
       [:button {:label "Clear rows…" :on-click open-confirm}]]]
     [:panel {:dock "fill" :clips true}
-     [:label {:text (str count) :size 28 :weight 600 :anchors {:left 24 :top 20}}]
+     [:label {:text (str count) :font-size 28 :weight 600 :anchor {:left 24 :top 20}}]
      [:label {:text "this number lives in Clojure: the view is a pure function of state"
-              :size 13 :color "$inkDim" :selectable true
-              :anchors {:left 24 :top 66 :right 24}}]
+              :font-size 13 :color "$inkDim" :selectable true
+              :anchor {:left 24 :top 66 :right 24}}]
      [:checkbox {:label "Auto-increment every second (server push, no clicks)"
                  :checked auto
                  :on-toggle (fn [s v] (-> s (assoc :auto v) (update :events inc)))
-                 :anchors {:left 24 :top 106}}]
-     [:grid {:columns [{:kind "content" :align "end"}
-                       {:kind "fill" :weight 1 :align "stretch"}]
+                 :anchor {:left 24 :top 106}}]
+     [:grid {:columns [{:align "end"}
+                       {:grow 1 :align "stretch"}]
              :col-gap 12 :row-gap 10
-             :anchors {:left 24 :top 144 :right 24}}
+             :anchor {:left 24 :top 144 :right 24}}
       (dim "Row prefix")
-      [:textfield {:value prefix :sensitive true
+      [:textfield {:value prefix :secret true
                    :placeholder "row prefix: Enter commits (try \"boom\")"
                    :on-input (fn [s v] (assoc s :mirror (format "server sees: %s (input)" (pr-str v))))
                    :on-commit commit-prefix}]
@@ -180,50 +182,49 @@ vec4 effect(vec2 uv) {
       [:select {:options ["Midnight" "Violet" "Light"]
                 :selected (:theme-idx state)
                 :on-select (fn [s i] ((apply-theme session i) s))}]
-      [:label {:text mirror :size 13 :color "$inkDim" :selectable true :span 2}]]]]])
+      [:label {:text mirror :font-size 13 :color "$inkDim" :selectable true :span 2}]]]]])
 
 (defn- rows-panel [{:keys [rows]}]
-  [:panel {:bg "$panelAlt" :radius 12 :border-color "$edgeSoft" :border-width 1
+  [:panel {:bg "$panelAlt" :radius 12 :border {:color "$edgeSoft" :width 1}
            :effect {:frag crt-frag}}
    [:scroll {:inset-bottom 16
-             :anchors {:left 1 :top 1 :right 1 :bottom 1}}
-    (into [:vstack {:spacing 8 :anchors {:left 20 :top 16 :right 20}}
+             :anchor {:left 1 :top 1 :right 1 :bottom 1}}
+    (into [:vstack {:gap 8 :anchor {:left 20 :top 16 :right 20}}
            [:label {:text "rows inserted by the server appear here"
-                    :size 13 :color "$inkDim"}]]
+                    :font-size 13 :color "$inkDim"}]]
           (for [{:keys [n label]} rows]
-            [:label {:key n :text label :size 13 :selectable true}]))]])
+            [:label {:key n :text label :font-size 13 :selectable true}]))]])
 
 (defn- table-panel [{:keys [sort-key sort-asc selected-row]}]
-  [:panel {:bg "$panelAlt" :radius 12 :border-color "$edgeSoft" :border-width 1}
+  [:panel {:bg "$panelAlt" :radius 12 :border {:color "$edgeSoft" :width 1}}
    [:label {:text (if selected-row
                     (str "Employees - selected " selected-row)
                     "Employees - 10,000 rows, virtualized; click headers to sort server-side")
-            :size 13 :color "$inkDim"
-            :anchors {:left 16 :top 12 :right 16}}]
+            :font-size 13 :color "$inkDim"
+            :anchor {:left 16 :top 12 :right 16}}]
    [:table {:columns [{:key "id" :title "ID" :width 90}
                       {:key "name" :title "Name" :weight 2}
                       {:key "email" :title "Email" :weight 3}
                       {:key "role" :title "Role" :weight 1}]
             :row-count (count employees)
-            :sort-key sort-key
-            :sort-dir (if sort-asc "asc" "desc")
+            :sort-by {:key sort-key :dir (if sort-asc "asc" "desc")}
             :rows (fn [state start end]
-                    (let [rows (sorted-employees (:sort-key state) (:sort-asc state))]
-                      (for [i (range (max 0 start) (min (count rows) (inc end)))
-                            :let [e (nth rows i)]]
-                        [(:id e) (:name e) (:email e) (:role e)])))
+                    (for [i (range (max 0 start) (min (count employees) (inc end)))
+                          :let [e (employee-at (:sort-key state) (:sort-asc state) i)]]
+                      [(:id e) (:name e) (:email e) (:role e)]))
             :on-sort (fn [s v]
-                       (-> s
-                           (assoc :sort-key (get v "key") :sort-asc (get v "asc")
-                                  :selected-row nil)
-                           (update :events inc)))
+                       (if (contains? employees-by (get v "key"))
+                         (-> s
+                             (assoc :sort-key (get v "key") :sort-asc (get v "asc")
+                                    :selected-row nil)
+                             (update :events inc))
+                         s))
             :on-row-select (fn [s i]
-                             (let [rows (sorted-employees (:sort-key s) (:sort-asc s))
-                                   e (nth rows i nil)]
+                             (let [e (employee-at (:sort-key s) (:sort-asc s) i)]
                                (-> s
                                    (assoc :selected-row (when e (str (:id e) " · " (:name e))))
                                    (update :events inc))))
-            :anchors {:left 16 :top 40 :right 16 :bottom 16}}]])
+            :anchor {:left 16 :top 40 :right 16 :bottom 16}}]])
 
 (defn header-title
   []
@@ -231,41 +232,41 @@ vec4 effect(vec2 uv) {
 
 (defn view [{:keys [confirm? now events who] :as state} session]
   [:panel {}
-   [:dock {:anchors {:left 0 :right 0 :top 0 :bottom 0}}
+   [:dock {:anchor {:left 0 :right 0 :top 0 :bottom 0}}
     [:panel {:dock "top" :height 84}
-     [:label {:text (header-title) :size 22 :weight 600
-              :anchors {:left 32 :top 22}}]
+     [:label {:text (header-title) :font-size 22 :weight 600
+              :anchor {:left 32 :top 22}}]
      [:label {:text "the view is a pure function of state; the diff becomes protocol patches"
-              :size 13 :color "$inkDim" :selectable true
-              :anchors {:left 32 :top 56 :right 120}}]
+              :font-size 13 :color "$inkDim" :selectable true
+              :anchor {:left 32 :top 56 :right 120}}]
      [:image {:src "/assets/avatar.png" :fit "cover" :radius 22 :alt (str "avatar for " who)
               :width 44 :height 44
-              :anchors {:right 32 :center-y 0}}]]
+              :anchor {:right 32 :center-y 0}}]]
     [:panel {:dock "bottom" :height 34}
      [:label {:text (format "%s · %d events handled · signed in as %s · one Clojure thread per session"
                             now events who)
-              :size 12 :color "$inkFaint"
-              :anchors {:left 32 :center-y 0 :right 16}}]]
+              :font-size 12 :color "$inkFaint"
+              :anchor {:left 32 :center-y 0 :right 16}}]]
     [:panel {:dock "fill"}
-     [:vsplit {:pos 364 :min-a 280 :min-b 160
-               :anchors {:left 32 :top 12 :right 32 :bottom 12}}
-      [:hsplit {:pos 552 :min-a 520 :min-b 200}
+     [:vsplit {:pos 364 :min [280 160]
+               :anchor {:left 32 :top 12 :right 32 :bottom 12}}
+      [:hsplit {:pos 552 :min [520 200]}
        (window state session)
-       [:vsplit {:pos 210 :min-a 120 :min-b 120}
+       [:vsplit {:pos 210 :min [120 120]}
         (rows-panel state)
-        [:panel {:bg "$panelAlt" :radius 12 :border-color "$edgeSoft" :border-width 1}
+        [:panel {:bg "$panelAlt" :radius 12 :border {:color "$edgeSoft" :width 1}}
          [:label {:text "raymarched in GLSL - u_time from the client clock"
-                  :size 12 :color "$inkFaint"
-                  :anchors {:left 14 :top 10 :right 14}}]
+                  :font-size 12 :color "$inkFaint"
+                  :anchor {:left 14 :top 10 :right 14}}]
          [:shader {:frag torus-frag :animate true
-                   :anchors {:left 12 :top 32 :right 12 :bottom 12}}]]]]
+                   :anchor {:left 12 :top 32 :right 12 :bottom 12}}]]]]
       (table-panel state)]]]
    (when confirm?
-     [:dialog {:title "Clear all rows?" :card-width 440 :card-height 168
+     [:dialog {:title "Clear all rows?" :card-size [440 168]
                :on-dismiss (fn [s] (assoc s :confirm? false))}
       [:label {:text "This removes every row the server inserted. There is no undo."
-               :size 13 :color "$inkDim" :anchors {:left 20 :top 16}}]
-      [:hstack {:spacing 10 :anchors {:right 20 :bottom 20}}
+               :font-size 13 :color "$inkDim" :anchor {:left 20 :top 16}}]
+      [:hstack {:gap 10 :anchor {:right 20 :bottom 20}}
        [:button {:label "Cancel" :on-click (fn [s] (assoc s :confirm? false))}]
        [:button {:label "Clear rows" :primary true :on-click clear-rows}]]])])
 
@@ -282,9 +283,9 @@ vec4 effect(vec2 uv) {
   (c/swap-state! session assoc :who (str (c/identity-of session)))
   (c/set-menu! session
                [{:title "Rows"
-                 :items [{:title "Add Row" :key "n" :on-pick add-row}
+                 :items [{:title "Add Row" :shortcut "n" :on-pick add-row}
                          {:sep true}
-                         {:title "Clear Rows…" :key "shift+cmd+k" :on-pick open-confirm}]}
+                         {:title "Clear Rows…" :shortcut "shift+cmd+k" :on-pick open-confirm}]}
                 {:title "Theme"
                  :items (vec (map-indexed (fn [i title]
                                             {:title title :on-pick (apply-theme session i)})

@@ -4,13 +4,27 @@
             [clojure.data.json :as json]
             [clojure.string :as str]
             [org.httpkit.server :as hk])
-  (:import [java.util.concurrent Executors ExecutorService TimeUnit
-            ScheduledExecutorService]))
+  (:import [java.io IOException]
+           [java.lang.reflect Field]
+           [java.nio ByteBuffer]
+           [java.nio.channels SelectionKey SocketChannel]
+           [java.nio.charset StandardCharsets]
+           [java.util Base64 List]
+           [java.util.concurrent ConcurrentLinkedQueue Executors ExecutorService Future
+            ScheduledExecutorService ThreadFactory TimeUnit]
+           [java.util.concurrent.atomic AtomicInteger]
+           [org.httpkit HttpUtils]
+           [org.httpkit.server AsyncChannel HttpServer ServerAtta WSDecoder]))
 
 (defonce ^:private registry (atom {}))      ; token -> session
 (defonce ^:private sid-counter (atom 0))
 (defonce ^:private ^ScheduledExecutorService timer
   (Executors/newSingleThreadScheduledExecutor))
+(defonce ^:private ^ExecutorService workers
+  (Executors/newCachedThreadPool
+   (reify ThreadFactory
+     (newThread [_ task]
+       (doto (Thread. task "caution-session") (.setDaemon true))))))
 
 (defn- log [& args] (apply println "caution:" args))
 
@@ -18,22 +32,71 @@
   "CAUTION_DEBUG=1 logs every outgoing message"
   (some? (System/getenv "CAUTION_DEBUG")))
 
-;; -- handler invocation --------------------------------------------------------
-
-(defn- takes-value?
-  [f]
-  (some (fn [^java.lang.reflect.Method m]
-          (and (= "invoke" (.getName m)) (= 2 (alength (.getParameterTypes m)))))
-        (.getDeclaredMethods (class f))))
-
-(defn- invoke-handler [f state value]
-  (if (takes-value? f) (f state value) (f state)))
-
 ;; -- protocol output -----------------------------------------------------------
+
+(declare close!)
+
+(defn- hang-up!
+  [sess ch why]
+  (log (format "session %d hanging up: %s" (:sid @sess) why))
+  (close! sess ch)
+  (some-> ch hk/close)
+  false)
+
+(def ^:private max-save-bytes (* 32 1024 1024))
+
+(def ^:private max-unsent-bytes (* 2 max-save-bytes))
+
+(def ^:private ^Field channel-key
+  (doto (.getDeclaredField AsyncChannel "key") (.setAccessible true)))
+
+(def ^:private ^Field channel-server
+  (doto (.getDeclaredField AsyncChannel "server") (.setAccessible true)))
+
+(def ^:private ^Field queued-writes
+  (doto (.getDeclaredField ServerAtta "toWrites") (.setAccessible true)))
+
+(defn- unsent-bytes
+  [ch]
+  (let [connection (.attachment ^SelectionKey (.get channel-key ch))]
+    (locking connection
+      (reduce (fn [n ^ByteBuffer b] (+ n (.remaining b))) 0 ^List (.get queued-writes connection)))))
+
+(defn- abandon!
+  [ch]
+  (try
+    (.shutdownOutput ^SocketChannel (.channel ^SelectionKey (.get channel-key ch)))
+    (catch IOException _ nil)))
+
+(defn- accepting?
+  [sess ch]
+  (or (<= (unsent-bytes ch) max-unsent-bytes)
+      (do (hang-up! sess ch "the client stopped reading")
+          (abandon! ch)
+          false)))
+
+(defn- send-text! [sess ch ^String text]
+  (and (accepting? sess ch) (hk/send! ch text)))
+
+(defn- send-encoded!
+  [sess ch ^bytes text]
+  (and (accepting? sess ch)
+       (hk/open? ch)
+       (let [frame (HttpUtils/WsEncode WSDecoder/OPCODE_TEXT text)]
+         (.tryWrite ^HttpServer (.get channel-server ch)
+                    ^SelectionKey (.get channel-key ch)
+                    ^"[Ljava.nio.ByteBuffer;" (into-array ByteBuffer [frame]))
+         true)))
 
 (defn- send-json! [sess msg]
   (when-let [ch (:channel @sess)]
-    (hk/send! ch (json/write-str msg))))
+    (if-let [raw (try (json/write-str msg)
+                      (catch Exception e
+                        (log (format "session %d cannot encode a %s message: %s"
+                                     (:sid @sess) (get msg "t") (.getMessage e)))
+                        nil))]
+      (send-text! sess ch raw)
+      (hang-up! sess ch "a message could not be encoded, so the client remounts"))))
 
 (defn- kname [k]
   (if (or (keyword? k) (symbol? k)) (name k) (str k)))
@@ -47,21 +110,49 @@
     (some #(key-id % k) (:kids node))))
 
 (defn- cmd-ops [tree index cmds]
-  (keep (fn [{:keys [k cmd]}]
+  (keep (fn [{:keys [k cmd value]}]
           (when-let [id (key-id tree k)]
             (cond-> {"op" "cmd" "id" id "cmd" cmd}
-              (= cmd "value") (assoc "value" (get-in (index id) [:props "value"])))))
+              value (assoc "value" value)
+              (= cmd "value") (assoc "value" (some-> (get-in (index id) [:props "value"]) str)))))
         cmds))
+
+(defn- note-older-client!
+  [sess cap what sent?]
+  (let [{:keys [caps noted sid]} @sess]
+    (when (and (not (contains? caps cap)) (not (contains? noted cap)) (sent?))
+      (swap! sess update :noted (fnil conj #{}) cap)
+      (log (format "session %d: this client is older than %s" sid what)))))
+
+(def ^:private arrays-note "shader arrays, so a shader that reads them will not draw")
+
+(defn- has-arrays?
+  [wire-node]
+  (or (contains? (get wire-node "p") "arrays")
+      (some has-arrays? (get wire-node "kids"))))
+
+(defn- sends-arrays? [op]
+  (case (get op "op")
+    "set" (contains? (get op "p") "arrays")
+    "insert" (has-arrays? (get op "node"))
+    false))
+
+(defn- clock-cmd? [op]
+  (and (= "cmd" (get op "op")) (= "clock" (get op "cmd"))))
 
 (declare drop-sent-cookies!)
 
 (defn- send-mount! [sess]
   (let [m (swap! sess update :seq inc)
-        focus (some->> (:focus-key m) (key-id (:tree m)))]
+        focus (some->> (:focus-key m) (key-id (:tree m)))
+        bundle (when-let [version (:bundle-version m)] (version))
+        root (w/->wire (:tree m) (:echoes m))]
     (when debug? (log (format "session %d -> mount" (:sid m))))
+    (note-older-client! sess "arrays" arrays-note #(has-arrays? root))
     (when (send-json! sess (cond-> {"t" "mount" "seq" (:seq m) "sid" (:token m)
-                              "root" (w/->wire (:tree m))
+                              "root" root
                               "fileCap" (:max-drop-bytes m)}
+                       bundle        (assoc "bundle" bundle)
                        focus         (assoc "focus" focus)
                        (:theme m)    (assoc "theme" (:theme m))
                        (:metrics m)  (assoc "metrics" (:metrics m))
@@ -71,7 +162,7 @@
                        (:title m)    (assoc "title" (:title m))
                        (:motion m)   (assoc "motion" (name (:motion m)))
                        (seq (:cookies m)) (assoc "cookies" (:cookies m))
-                       (:keys m)     (assoc "keys" (:keys m))
+                       (:shortcuts m) (assoc "shortcuts" (:shortcuts m))
                        (:font-roles m) (assoc "fonts" (:font-roles m))
                        (or (:preloads m) (:sound-preloads m) (:fonts m))
                        (assoc "resources"
@@ -92,79 +183,150 @@
                                (get r "start") (count (get r "rows"))
                                (first (get r "rows")))
                        ""))))
+      (note-older-client! sess "arrays" arrays-note #(some sends-arrays? ops))
+      (note-older-client! sess "clock" "the shader clock command" #(some clock-cmd? ops))
       (send-json! sess {"t" "patch" "seq" (:seq m) "ops" (vec ops)}))))
 
 ;; -- rows (virtualized tables) --------------------------------------------------
 
+(def ^:private max-row-window 4096)
+
+(defn- row-window
+  [value]
+  (let [row (fn [k]
+              (let [n (when (map? value) (get value k))]
+                (if (number? n) (long (min (max n 0) Integer/MAX_VALUE)) 0)))
+        start (row "start")]
+    [start (min (max (row "end") (dec start)) (+ start max-row-window -1))]))
+
 (defn- table-rows
   [node state start end]
-  (when-let [f (:rows node)]
-    (let [raw   (vec (f state start end))
-          tree? (map? (first raw))]
-      {:rows (mapv (fn [r] (mapv str (if tree? (:cells r) r))) raw)
-       :meta (when tree?
-               (mapv (fn [{{:keys [key d k x]} :meta}]
-                       (cond-> {"key" (str key) "d" (or d 0)}
-                         k (assoc "k" true)
-                         x (assoc "x" true)))
-                     raw))})))
+  (let [row-count (get-in node [:props "rowCount"])
+        end (if (number? row-count) (min end (dec (long row-count))) end)]
+    (when-let [f (and (<= start end) (:rows node))]
+      (let [raw   (vec (f state start end))
+            tree? (map? (first raw))]
+        (cond-> {:rows (mapv (fn [r] (mapv str (if tree? (:cells r) r))) raw)}
+          tree? (assoc :meta (mapv (fn [{{:keys [key d k x]} :meta}]
+                                     (cond-> {"key" (kname key) "d" (if (number? d) (long d) 0)}
+                                       k (assoc "k" true)
+                                       x (assoc "x" true)))
+                                   raw)
+                       :keys (into {} (map (fn [row] (let [k (:key (:meta row))] [(kname k) k]))) raw)))))))
 
 (defn- rows-op [id start reset {:keys [rows meta]}]
   (cond-> {"op" "rows" "id" id "start" start "reset" reset "rows" rows}
     meta (assoc "meta" meta)))
 
+(def ^:private max-row-keys (* 2 max-row-window))
+
+(defn- hold-rows
+  [sess-map id w reset?]
+  (let [known (if reset? nil (get-in sess-map [:row-keys id]))
+        known (if (< max-row-keys (+ (count known) (count (:keys w)))) nil known)]
+    (cond-> (assoc-in sess-map [:rows-cache id] w)
+      (:keys w) (assoc-in [:row-keys id] (merge known (:keys w))))))
+
 (defn- refresh-rows!
   [sess]
-  (let [{:keys [index ranges rows-cache !state]} @sess
-        state @!state]
+  (let [{:keys [index ranges !state]} @sess
+        state @!state
+        gone (remove #(contains? index %) (keys ranges))]
+    (when (seq gone)
+      (swap! sess (fn [m]
+                    (reduce (fn [m k] (update m k #(apply dissoc % gone)))
+                            m
+                            [:ranges :rows-cache :row-keys]))))
     (doseq [[id [start end]] ranges
-            :let [node (get index id)
-                  w (table-rows node state start end)]
-            :when (and w (not= w (get rows-cache id)))]
-      (swap! sess assoc-in [:rows-cache id] w)
-      (send-ops! sess [(rows-op id start false w)]))))
+            :let [w (some-> (get index id) (table-rows state start end))]
+            :when (and w (not= w (get-in @sess [:rows-cache id])))]
+      (swap! sess hold-rows id w true)
+      (send-ops! sess [(rows-op id start true w)]))))
 
 ;; -- render loop -----------------------------------------------------------------
 
-(declare crash-overlay schedule-render!)
+(declare crash-dialog schedule-render!)
 
-(defn- render! [sess]
-  (let [{:keys [view !state tree next-id overlays]} @sess
+(defn- report!
+  [sess what ^Throwable t]
+  (log (format "session %d error in %s: %s" (:sid @sess) what (.getMessage t)))
+  (.printStackTrace t)
+  (when-not (:crash-dialog @sess)
+    (swap! sess assoc :crash-dialog (crash-dialog sess))
+    true))
+
+(defn- app-part
+  [tree]
+  (if (= ::crash-dialog (:key (peek (:kids tree))))
+    (update tree :kids pop)
+    tree))
+
+(defn- app-tree
+  [sess state]
+  (let [{:keys [view tree]} @sess
+        last-built (app-part tree)]
+    (try
+      (w/normalize (view state sess) last-built)
+      (catch Throwable t
+        (report! sess "the view" t)
+        (or last-built (w/normalize [:panel {}]))))))
+
+(defn- rebuild!
+  [sess]
+  (let [{:keys [!state tree next-id index echoes caps]} @sess
         [state] (swap-vals! !state #(if (map? %) (dissoc % :caution.core/cmds) %))
         cmds (when (map? state) (:caution.core/cmds state))
-        app (w/normalize (view state sess))
-        ;; Session-managed overlays (crash dialogs) ride along as extra root
-        ;; children so the diff treats them like any other node.
-        new (update app :kids into overlays)
-        {:keys [tree ops next-id remount?]} (d/reconcile tree new next-id)
-        index (w/index-tree tree)
-        cmd-ops (cmd-ops tree index cmds)]
-    (swap! sess assoc :tree tree :next-id next-id :index index)
+        app (app-tree sess state)
+        dialog (:crash-dialog @sess)
+        new (if dialog
+              (-> app (update :kids conj dialog) (dissoc :form))
+              app)
+        {:keys [tree ops next-id index remount?]} (d/reconcile tree new next-id index echoes caps)]
+    (swap! sess assoc :tree tree :next-id next-id :index index :echoes nil :stale false)
     (when-let [k (:k (last (filter #(= "focus" (:cmd %)) cmds)))]
       (swap! sess assoc :focus-key k))
-    (if remount?
-      (do (send-mount! sess) (send-ops! sess cmd-ops))
-      (send-ops! sess (into (vec ops) cmd-ops)))
-    (refresh-rows! sess)))
+    {:ops ops :remount? remount? :cmd-ops (cmd-ops tree index cmds)}))
+
+(defn- render!
+  [sess]
+  (if (:channel @sess)
+    (let [{:keys [ops remount? cmd-ops]} (rebuild! sess)]
+      (if remount?
+        (do (send-mount! sess) (send-ops! sess cmd-ops))
+        (send-ops! sess (into (vec ops) cmd-ops)))
+      (refresh-rows! sess))
+    (swap! sess assoc :stale true)))
 
 (defn- guard
   [sess what f]
   (try
     (f)
     (catch Throwable t
-      (log (format "session %d error in %s: %s" (:sid @sess) what (.getMessage t)))
-      (.printStackTrace t)
-      (try
-        (swap! sess update :overlays conj (crash-overlay sess (str t)))
-        (render! sess)
-        (catch Throwable t2
-          (log "failed to show crash dialog:" (.getMessage t2)))))))
+      (when (report! sess what t)
+        (try
+          (render! sess)
+          (catch Throwable t2
+            (log "failed to show crash dialog:" (.getMessage t2))))))))
+
+(defn- run-tasks
+  [sess ^ConcurrentLinkedQueue tasks ^AtomicInteger waiting]
+  (loop []
+    (let [[what f] (.poll tasks)]
+      (guard sess what f)
+      (when (pos? (.decrementAndGet waiting))
+        (recur)))))
 
 (defn- post!
   [sess what f]
-  (let [^ExecutorService ex (:executor @sess)]
-    (when-not (.isShutdown ex)
-      (.execute ex ^Runnable (fn [] (guard sess what f))))))
+  (let [{:keys [^ConcurrentLinkedQueue tasks ^AtomicInteger waiting expired]} @sess]
+    (when-not expired
+      (.add tasks [what f])
+      (when (zero? (.getAndIncrement waiting))
+        (.execute workers ^Runnable (fn [] (run-tasks sess tasks waiting)))))))
+
+(defn- push-ops!
+  [sess ops]
+  (post! sess "send" (fn [] (send-ops! sess ops))))
 
 (defn- schedule-render! [sess]
   (when (compare-and-set! (:dirty @sess) false true)
@@ -191,14 +353,14 @@
   "Push design tokens (a map of token name -> color string)"
   [sess tokens]
   (swap! sess assoc :theme tokens)
-  (send-ops! sess [{"op" "theme" "tokens" tokens}])
+  (push-ops! sess [{"op" "theme" "tokens" tokens}])
   nil)
 
 (defn set-metrics!
   "Push metric tokens (a map of token name -> logical-px number)"
   [sess tokens]
   (swap! sess assoc :metrics tokens)
-  (send-ops! sess [{"op" "metrics" "metrics" tokens}])
+  (push-ops! sess [{"op" "metrics" "metrics" tokens}])
   nil)
 
 (defn set-motion!
@@ -207,7 +369,7 @@
   preference and is the default, :full and :reduced override it"
   [sess motion]
   (swap! sess assoc :motion motion)
-  (send-ops! sess [{"op" "motion" "motion" (name motion)}])
+  (push-ops! sess [{"op" "motion" "motion" (name motion)}])
   nil)
 
 ;; -- cookies -----------------------------------------------------------------------
@@ -245,7 +407,7 @@
   [sess c]
   (if-let [raw (set-cookie-str c)]
     (do (swap! sess update :cookies (fnil conj []) raw)
-        (flush-cookies! sess))
+        (post! sess "cookies" (fn [] (flush-cookies! sess))))
     (log (format "session %d dropped invalid cookie %s" (:sid @sess) (pr-str (:name c)))))
   nil)
 
@@ -253,7 +415,7 @@
   "Name the window: the browser tab's title, the native titlebar."
   [sess title]
   (swap! sess assoc :title title)
-  (send-ops! sess [{"op" "title" "title" title}])
+  (push-ops! sess [{"op" "title" "title" title}])
   nil)
 
 (defn preload!
@@ -263,7 +425,7 @@
         fresh (vec (remove known srcs))]
     (when (seq fresh)
       (swap! sess update :preloads (fnil into []) fresh)
-      (send-ops! sess [{"op" "resource" "images" fresh}])))
+      (push-ops! sess [{"op" "resource" "images" fresh}])))
   nil)
 
 (defn add-font!
@@ -280,7 +442,7 @@
                  (if i
                    (update-in fs [i "srcs"] into fresh)
                    (conj fs {"family" family "srcs" fresh})))))
-      (send-ops! sess [{"op" "resource" "fonts" [{"family" family "srcs" fresh}]}])))
+      (push-ops! sess [{"op" "resource" "fonts" [{"family" family "srcs" fresh}]}])))
   nil)
 
 (defn set-fonts!
@@ -289,7 +451,7 @@
   [sess ui mono & fallback]
   (let [roles {"ui" ui "mono" mono "fallback" (vec fallback)}]
     (swap! sess assoc :font-roles roles)
-    (send-ops! sess [(assoc roles "op" "fonts")]))
+    (push-ops! sess [(assoc roles "op" "fonts")]))
   nil)
 
 (defn set-sounds!
@@ -298,7 +460,7 @@
   type; the ones left out are silent"
   [sess tokens]
   (swap! sess assoc :sounds tokens)
-  (send-ops! sess [{"op" "sounds" "tokens" tokens}])
+  (push-ops! sess [{"op" "sounds" "tokens" tokens}])
   nil)
 
 (defn preload-sounds!
@@ -308,14 +470,14 @@
         fresh (vec (remove known srcs))]
     (when (seq fresh)
       (swap! sess update :sound-preloads (fnil into []) fresh)
-      (send-ops! sess [{"op" "resource" "sounds" fresh}])))
+      (push-ops! sess [{"op" "resource" "sounds" fresh}])))
   nil)
 
 (defn play!
   "Play a WAV once on the client, by URL or data: URI. Fire and forget: a
   browser drops sounds until the user has clicked or typed in the page"
   [sess src]
-  (send-ops! sess [{"op" "play" "src" src}])
+  (push-ops! sess [{"op" "play" "src" src}])
   nil)
 
 (defn loop!
@@ -323,31 +485,29 @@
   [sess src]
   (when-not (some #{src} (:loops @sess))
     (swap! sess update :loops (fnil conj []) src)
-    (send-ops! sess [{"op" "play" "src" src "loop" true}]))
+    (push-ops! sess [{"op" "play" "src" src "loop" true}]))
   nil)
 
 (defn stop!
   "Stop every playing instance of src, looping or not"
   [sess src]
   (swap! sess update :loops (fn [ls] (vec (remove #{src} ls))))
-  (send-ops! sess [{"op" "stop" "src" src}])
+  (push-ops! sess [{"op" "stop" "src" src}])
   nil)
 
 (defn stop-all!
   "Stop every sound"
   [sess]
   (swap! sess assoc :loops nil)
-  (send-ops! sess [{"op" "stop"}])
+  (push-ops! sess [{"op" "stop"}])
   nil)
 
-(defn set-keys!
-  "Register session-wide shortcuts: a vector of {:key \"cmd+j\" :handler f}
-  where f is (fn [state])"
-  [sess combos]
-  (let [ks (vec (map-indexed (fn [i c] {"id" (inc i) "key" (:key c)}) combos))
-        hs (into {} (map-indexed (fn [i c] [(inc i) (:handler c)]) combos))]
-    (swap! sess assoc :keys ks :key-handlers hs)
-    (send-ops! sess [{"op" "keys" "keys" ks}]))
+(defn set-shortcuts!
+  [sess shortcuts]
+  (let [specs (vec (map-indexed (fn [i c] {"id" (inc i) "shortcut" (:shortcut c)}) shortcuts))
+        hs (into {} (map-indexed (fn [i c] [(inc i) (:handler c)]) shortcuts))]
+    (swap! sess assoc :shortcuts specs :shortcut-handlers hs)
+    (push-ops! sess [{"op" "shortcuts" "shortcuts" specs}]))
   nil)
 
 (defn set-aux!
@@ -407,18 +567,40 @@
   (swap! sess assoc :file-drag-handler f)
   nil)
 
+(defn- save-message
+  ^bytes [seq name ^bytes data]
+  (let [head (.getBytes (str "{\"t\":\"patch\",\"seq\":" seq ",\"ops\":[{\"op\":\"save\",\"name\":"
+                             (json/write-str name) ",\"data\":\"")
+                        StandardCharsets/US_ASCII)
+        tail (.getBytes "\"}]}" StandardCharsets/US_ASCII)
+        encoded (* 4 (quot (+ (alength data) 2) 3))
+        out (byte-array (+ (alength head) encoded (alength tail)))]
+    ;; the encoder only writes at offset 0, so encode there and shift into place
+    (.encode (Base64/getEncoder) data out)
+    (System/arraycopy out 0 out (alength head) encoded)
+    (System/arraycopy head 0 out 0 (alength head))
+    (System/arraycopy tail 0 out (+ (alength head) encoded) (alength tail))
+    out))
+
 (defn save-file!
   "Hand the client a file to save: the browser downloads it, the native
   terminal writes it to the Downloads folder"
   [sess name ^bytes data]
-  (send-ops! sess [{"op" "save" "name" name
-                    "data" (.encodeToString (java.util.Base64/getEncoder) data)}])
+  (when (< max-save-bytes (alength data))
+    (throw (ex-info (format "caution: a save of %d bytes is over the limit of %d"
+                            (alength data) max-save-bytes)
+                    {:name name})))
+  (post! sess "save"
+         (fn []
+           (let [seq (:seq (swap! sess update :seq inc))]
+             (when-let [ch (:channel @sess)]
+               (send-encoded! sess ch (save-message seq name data))))))
   nil)
 
 (defn write-clipboard!
   "Put text on the client's clipboard"
   [sess text]
-  (send-ops! sess [{"op" "clipboard" "text" text}])
+  (push-ops! sess [{"op" "clipboard" "text" text}])
   nil)
 
 (defn set-menu!
@@ -427,7 +609,7 @@
   [sess menus]
   (let [{:keys [menu handlers]} (w/menus->wire menus)]
     (swap! sess assoc :menu menu :menu-handlers handlers)
-    (send-ops! sess [{"op" "menu" "menu" menu}]))
+    (push-ops! sess [{"op" "menu" "menu" menu}]))
   nil)
 
 (defn identity-of
@@ -457,22 +639,21 @@
     (doseq [sess sessions] (schedule-render! sess))
     (count sessions)))
 
-(defn- crash-overlay [sess msg]
-  (let [k (str (gensym "crash"))
-        dismiss (fn [state]
-                  (swap! sess update :overlays
-                         (fn [os] (vec (remove #(= k (:key %)) os))))
+(defn- crash-dialog [sess]
+  (let [dismiss (fn [state]
+                  (swap! sess dissoc :crash-dialog)
                   (schedule-render! sess)
                   state)]
     (w/normalize
-     [:dialog {:key k :title "Internal error" :card-width 540 :card-height 190
+     [:dialog {:key ::crash-dialog :title "Internal error" :card-size [540 190]
                :on-dismiss dismiss}
       [:label {:text "a server-side handler threw; the app may be in an inconsistent state"
-               :size 13 :color "$inkDim" :anchors {:left 20 :top 14 :right 20}}]
-      [:label {:text msg :size 12 :mono true :color "#ff6b6b" :selectable true
-               :anchors {:left 20 :top 44 :right 20}}]
+               :font-size 13 :color "$inkDim" :anchor {:left 20 :top 14 :right 20}}]
+      [:label {:text (format "session %d - the details are in the server log" (:sid @sess))
+               :font-size 12 :mono true :color "#ff6b6b" :selectable true
+               :anchor {:left 20 :top 44 :right 20}}]
       [:button {:label "Dismiss" :on-click dismiss
-                :anchors {:right 20 :bottom 16}}]])))
+                :anchor {:right 20 :bottom 16}}]])))
 
 (def ^:private max-drop-files 1024)
 
@@ -536,18 +717,38 @@
                             {"selected" v}))
    "split-resize" (fn [v] {"pos" v})
    "tab"          (fn [v] {"value" (get v "value")})
-   "sort"         (fn [v] {"sortKey" (get v "key")
-                           "sortDir" (if (get v "asc") "asc" "desc")})})
+   "sort"         (fn [v] {"sortBy" {"key" (get v "key")
+                                     "dir" (if (get v "asc") "asc" "desc")}})})
 
-(defn- echo-into-tree
-  "Apply the local echo to our mounted copy of the node."
-  [tree id props]
-  (if (= (:id tree) id)
-    (update tree :props merge props)
-    (update tree :kids (fn [ks] (mapv #(echo-into-tree % id props) ks)))))
+(def ^:private bare-events #{"click" "dismiss"})
 
-(defn- dispatch! [sess {:strs [id ev value]}]
-  (let [id (long (or id 0))]
+(def ^:private row-events #{"toggle" "row-select" "row-activate" "cell-activate" "context"})
+
+(defn- context-pick
+  [{:strs [value row key]}]
+  (let [on-row? (and (integer? row) (not (neg? row)))]
+    (cond-> {"id" value}
+      on-row? (assoc "row" row)
+      (and on-row? (string? key) (not= "" key)) (assoc "key" key))))
+
+(defn- with-app-key
+  [sess id ev value]
+  (let [known (get-in @sess [:row-keys id])
+        wire-key (when (and known (row-events ev) (map? value)) (get value "key"))]
+    (if (contains? known wire-key)
+      (assoc value "key" (get known wire-key))
+      value)))
+
+(defn- window-report!
+  [sess handler-key k invert? flag]
+  (when (not= flag (boolean (get @sess k)))
+    (swap! sess assoc k flag)
+    (when-let [h (get @sess handler-key)]
+      (let [v (if invert? (not flag) flag)]
+        (swap! (:!state @sess) (fn [s] (or (h s v) s)))))))
+
+(defn- dispatch! [sess {:strs [id ev value] :as msg}]
+  (let [id (or id 0)]
     (cond
       ;; Session-level events carry node id 0, because no widget owns them.
       (zero? id)
@@ -559,23 +760,14 @@
         "menu"   (when-let [h (and (number? value)
                                    (get (:menu-handlers @sess) (long value)))]
                    (swap! (:!state @sess) (fn [s] (or (h s) s))))
-        "key"    (when-let [h (and (number? value)
-                                   (get (:key-handlers @sess) (long value)))]
+        "shortcut" (when-let [h (and (number? value)
+                                     (get (:shortcut-handlers @sess) (long value)))]
                    (swap! (:!state @sess) (fn [s] (or (h s) s))))
         "aux"    (when-let [h (and (number? value) (:aux-handler @sess))]
                    (swap! (:!state @sess) (fn [s] (or (h s (long value)) s))))
-        "fullscreen" (do (swap! sess assoc :fullscreen (boolean value))
-                          (when-let [h (:fullscreen-handler @sess)]
-                            (swap! (:!state @sess)
-                                   (fn [s] (or (h s (boolean value)) s)))))
-        "focus"  (do (swap! sess assoc :unfocused (not value))
-                     (when-let [h (:focus-handler @sess)]
-                       (swap! (:!state @sess)
-                              (fn [s] (or (h s (boolean value)) s)))))
-        "visible" (do (swap! sess assoc :hidden (not value))
-                      (when-let [h (:visible-handler @sess)]
-                        (swap! (:!state @sess)
-                               (fn [s] (or (h s (boolean value)) s)))))
+        "fullscreen" (window-report! sess :fullscreen-handler :fullscreen false (boolean value))
+        "focus"  (window-report! sess :focus-handler :unfocused true (not value))
+        "visible" (window-report! sess :visible-handler :hidden true (not value))
         "filedrag" (when-let [h (:file-drag-handler @sess)]
                      (swap! (:!state @sess) (fn [s] (or (h s (boolean value)) s))))
         "filedrop" (when (map? value)
@@ -589,29 +781,31 @@
       :else
       (when-let [node (get (:index @sess) id)]
         (when-let [echo (echo-props ev)]
-          (let [props (echo value)]
-            (swap! sess (fn [s] (-> s
-                                    (update :tree echo-into-tree id props)
-                                    (update-in [:index id :props] merge props))))))
+          (swap! sess update-in [:echoes id] merge (echo value)))
         (if (= ev "visible-range")
-          (let [start (long (get value "start" 0))
-                end   (long (get value "end" 0))
-                w     (table-rows node (state sess) start end)]
+          (let [[start end] (row-window value)
+                w (table-rows node (state sess) start end)]
             (swap! sess assoc-in [:ranges id] [start end])
             (when w
-              (swap! sess assoc-in [:rows-cache id] w)
+              (swap! sess hold-rows id w false)
               (send-ops! sess [(rows-op id start false w)])))
           (when-let [h (and (or (not= ev "grid-size")
                                  (and (map? value)
                                       (every? #(let [n (get value %)] (and (number? n) (pos? n)))
                                               ["cols" "rows"])))
                              (get (:handlers node) ev))]
-            (let [value (if (and (= ev "pick") (map? value))
+            (let [value (cond
+                          (and (= ev "pick") (map? value))
                           (assoc value "target" (:key (get (:index @sess) (get value "target"))))
-                          value)
+
+                          (= ev "context")
+                          (with-app-key sess id ev (context-pick msg))
+
+                          :else
+                          (with-app-key sess id ev value))
                   passed (atom false)]
               (swap! (:!state @sess)
-                     (fn [s] (let [s' (or (invoke-handler h s value) s)]
+                     (fn [s] (let [s' (or (if (bare-events ev) (h s) (h s value)) s)]
                                (reset! passed (instance? PassTab s'))
                                (if (instance? PassTab s') (:state s') s'))))
               (when (and (= ev "tab") @passed)
@@ -625,89 +819,114 @@
   tree. client-seq is the last seq the resuming client applied (nil for fresh
   connections): when it still matches ours, nothing changed while the client
   was away"
-  [sess ch client-seq]
-  (swap! sess assoc :channel ch :closed false)
-  (post! sess "drop reset" (fn [] (swap! sess assoc :drop nil)))
-  (post! sess "mount"
-         (fn []
-           (cond
-             (and client-seq (:tree @sess) (= client-seq (:seq @sess)))
-             (do (send-json! sess {"t" "resume" "seq" (:seq @sess)})
-                 (flush-cookies! sess)) ; set while the client was away
+  ([sess ch client-seq] (open! sess ch client-seq nil))
+  ([sess ch client-seq caps]
+   (let [[bound? replaced]
+         (locking sess
+           (if (:expired @sess)
+             [false nil]
+             (let [{:keys [channel expiry]} @sess]
+               (some-> ^Future expiry (.cancel false))
+               (swap! sess assoc :channel ch :caps caps :closed false :expiry nil)
+               [true channel])))]
+     (when bound?
+       (when (and replaced (not= replaced ch))
+         (hk/close replaced))
+       (post! sess "drop reset" (fn [] (swap! sess assoc :drop nil)))
+       (post! sess "mount"
+              (fn []
+                (let [{:keys [tree stale seq]} @sess]
+                  (if (and tree client-seq (= client-seq seq))
+                    (do (send-json! sess {"t" "resume" "seq" seq})
+                        (flush-cookies! sess) ; set while the client was away
+                        (when stale (render! sess)))
+                    (let [{:keys [cmd-ops]} (when (or stale (nil? tree)) (rebuild! sess))]
+                      (send-mount! sess)
+                      (send-ops! sess cmd-ops)
+                      (swap! sess assoc :rows-cache {})
+                      (refresh-rows! sess))))))
+       true))))
 
-             (:tree @sess)
-             (do (send-mount! sess)                ; resume with changes: replay
-                 (swap! sess assoc :rows-cache {})
-                 (refresh-rows! sess))
-
-             :else
-             (do (render! sess)                    ; first mount: build it
-                 (swap! sess assoc :rows-cache {})
-                 (refresh-rows! sess))))))
-
-(defn- expire! [sess]
-  (when (and (:closed @sess) (nil? (:channel @sess)))
+(defn- expire!
+  [sess disconnect]
+  (when (locking sess
+          (when (and (= disconnect (:disconnects @sess 0))
+                     (nil? (:channel @sess))
+                     (not (:expired @sess)))
+            (swap! sess assoc :expired true :closed true)
+            true))
     (log (format "session %d closed" (:sid @sess)))
-    (swap! sess assoc :expired true)
     (swap! registry dissoc (:token @sess))
     (remove-watch (:!state @sess) ::render)
     (when (var? (:view @sess))
       (remove-watch (:view @sess)
                     (keyword "caution.session" (str "reload-" (:sid @sess)))))
-    (.shutdown ^ExecutorService (:executor @sess))
     (when-let [on-close (:on-close @sess)]
       (try (on-close sess) (catch Throwable t (log "on-close threw:" (.getMessage t)))))))
 
 (defn close! [sess ch]
-  (when (= ch (:channel @sess))
-    (swap! sess assoc :channel nil :closed true)
-    (post! sess "drop reset" (fn [] (swap! sess assoc :drop nil)))
-    (log (format "session %d disconnected - resumable for %dms"
-                 (:sid @sess) (:grace-ms @sess)))
-    (.schedule timer ^Runnable (fn [] (expire! sess))
-               (long (:grace-ms @sess)) TimeUnit/MILLISECONDS)))
+  (locking sess
+    (when (and ch (= ch (:channel @sess)))
+      (let [disconnect (inc (:disconnects @sess 0))
+            grace (long (:grace-ms @sess))]
+        (swap! sess assoc :channel nil :closed true :disconnects disconnect
+               :expiry (.schedule timer ^Runnable (fn [] (expire! sess disconnect))
+                                  grace TimeUnit/MILLISECONDS))
+        (post! sess "drop reset" (fn [] (swap! sess assoc :drop nil)))
+        (log (format "session %d disconnected - resumable for %dms" (:sid @sess) grace))))))
 
 (defn close-session!
   "End the session now. The client reconnects into a fresh session and a
   fresh mount"
   [sess]
-  (let [ch (:channel @sess)]
-    (swap! sess assoc :channel nil :closed true)
-    (expire! sess)
+  (let [ch (locking sess
+             (let [{:keys [channel expiry]} @sess]
+               (some-> ^Future expiry (.cancel false))
+               (swap! sess assoc :channel nil :closed true :expiry nil)
+               channel))]
+    (expire! sess (:disconnects @sess 0))
     ;; after expire! drops it from the registry, so the client's reconnect
     ;; finds nothing to resume
     (some-> ch hk/close)
     nil))
 
+(defn- only-commands-taken?
+  [old new]
+  (and (map? old)
+       (contains? old :caution.core/cmds)
+       (= new (dissoc old :caution.core/cmds))))
+
 (defn new-session
   [{:keys [view init identity request vw vh on-mount on-close resume-grace-ms
-           instance max-drop-bytes]}]
+           instance max-drop-bytes bundle-version]}]
   (let [!state (atom (if (fn? init) (init) (or init {})))
         sess (atom {:sid      (swap! sid-counter inc)
                     :token    (cond->> (str (java.util.UUID/randomUUID))
                                 (seq instance) (str instance "."))
                     :max-drop-bytes (if (and max-drop-bytes (not (zero? max-drop-bytes)))
-                                      max-drop-bytes
+                                      (long max-drop-bytes)
                                       (* 32 1024 1024))
                     :view     view
                     :!state   !state
                     :identity identity
                     :request  request
+                    :bundle-version bundle-version
                     :vw       (or vw 0)
                     :vh       (or vh 0)
                     :on-close on-close
                     :grace-ms (or resume-grace-ms 60000)
                     :tree     nil
                     :index    {}
-                    :overlays []
                     :ranges   {}
                     :rows-cache {}
                     :next-id  1
                     :seq      0
                     :dirty    (atom false)
-                    :executor (Executors/newSingleThreadExecutor)})]
+                    :tasks    (ConcurrentLinkedQueue.)
+                    :waiting  (AtomicInteger.)})]
     (add-watch !state ::render (fn [_ _ old new]
-                                 (when (not= old new) (schedule-render! sess))))
+                                 (when-not (or (= old new) (only-commands-taken? old new))
+                                   (schedule-render! sess))))
     ;; Hot reload: when the view is a var (serve {:view #'view ...}), watch it -
     ;; re-defing the view at the REPL re-renders this session immediately.
     (when (var? view)
@@ -722,42 +941,82 @@
 
 (defn lookup [token] (get @registry token))
 
+(def ^:private stream-events
+  #{"input" "height" "col-resize" "split-resize" "visible-range" "drag" "rdrag"
+    "wheel" "resize" "filedrag" "bounds"})
+
+(def ^:private pointer-kinds #{"motion" "drag" "wheel"})
+
+(defn- event-bucket
+  [ev value]
+  (if (= "term-mouse" ev)
+    (when (and (map? value) (pointer-kinds (get value "kind"))) :pointer)
+    (when (stream-events ev) :events)))
+
 (defn- allow-event?
   "Token bucket: burst 240, refill 120/s"
-  [sess]
+  [sess bucket]
   (let [now (System/nanoTime)
-        {:keys [ev-tokens ev-last]} @sess
-        tokens (if ev-last
-                 (min 240.0 (+ ev-tokens (* (/ (- now ev-last) 1e9) 120.0)))
+        {:keys [tokens last]} (get-in @sess [:buckets bucket])
+        tokens (if last
+                 (min 240.0 (+ tokens (* (/ (- now last) 1e9) 120.0)))
                  240.0)
         ok? (>= tokens 1.0)]
-    (swap! sess assoc :ev-tokens (if ok? (dec tokens) tokens) :ev-last now)
+    (swap! sess assoc-in [:buckets bucket] {:tokens (if ok? (dec tokens) tokens) :last now})
     ok?))
 
+(def ^:private max-queued-event-bytes (* 2 1024 1024))
+
+(def ^:private queued-event-overhead 512)
+
+(defn- read-frame
+  [raw]
+  (let [msg (try (json/read-str raw) (catch Exception _ nil))]
+    (when (and (map? msg)
+               (or (not= "ev" (get msg "t"))
+                   (and (string? (get msg "ev"))
+                        (or (nil? (get msg "id")) (integer? (get msg "id"))))))
+      msg)))
+
+(defn- queue-event!
+  [sess ch msg cost]
+  (swap! sess update :queued-event-bytes (fnil + 0) cost)
+  (post! sess (str "event " (get msg "ev"))
+         (fn []
+           (swap! sess update :queued-event-bytes - cost)
+           (when (= ch (:channel @sess))
+             (dispatch! sess msg)))))
+
 (defn receive! [sess ch raw]
-  (let [msg (json/read-str raw)
-        ev (get msg "ev")]
-    (when (= "ev" (get msg "t"))
-      (cond
-        (= "filedrop" ev)
-        (let [n (count raw)
-              limit (+ (quot (* 4 (:max-drop-bytes @sess 0)) 3) (* 1024 1024))]
-          (when (and (= ch (:channel @sess))
-                     (<= (+ n (:drop-queued @sess 0)) limit))
-            (swap! sess update :drop-queued (fnil + 0) n)
-            (post! sess "event filedrop"
-                   (fn []
-                     (swap! sess update :drop-queued - n)
-                     (when (= ch (:channel @sess))
-                       (dispatch! sess msg))))))
+  (when (= ch (:channel @sess))
+    (if-let [msg (read-frame raw)]
+      (when (= "ev" (get msg "t"))
+        (let [ev (get msg "ev")
+              bucket (event-bucket ev (get msg "value"))
+              cost (+ queued-event-overhead (count raw))]
+          (cond
+            (= "filedrop" ev)
+            (let [n (count raw)
+                  limit (+ (quot (* 4 (:max-drop-bytes @sess 0)) 3) (* 1024 1024))]
+              (when (<= (+ n (:drop-queued @sess 0)) limit)
+                (swap! sess update :drop-queued (fnil + 0) n)
+                (post! sess "event filedrop"
+                       (fn []
+                         (swap! sess update :drop-queued - n)
+                         (when (= ch (:channel @sess))
+                           (dispatch! sess msg))))))
 
-        (allow-event? sess)
-        (post! sess (str "event " ev) (fn [] (dispatch! sess msg)))
+            (and bucket (not (allow-event? sess bucket)))
+            (log (format "session %d event flood - dropping %s" (:sid @sess) ev))
 
-        :else
-        (log (format "session %d event flood - dropping %s" (:sid @sess) ev))))))
+            (> (+ cost (:queued-event-bytes @sess 0)) max-queued-event-bytes)
+            (hang-up! sess ch "events arrive faster than the session handles them")
+
+            :else
+            (queue-event! sess ch msg cost))))
+      (hang-up! sess ch "the client sent a frame that is not a protocol message"))))
 
 (defn resumable?
   "A resume token only re-adopts a session minted for the same identity."
   [sess identity]
-  (and sess (:closed @sess) (= (:identity @sess) identity)))
+  (and sess (not (:expired @sess)) (= (:identity @sess) identity)))

@@ -64,17 +64,17 @@
       (dispatch! sess {"id" 0 "ev" "filedrop" "value" v}))
     (is (= [["hi"] 12.5 40] (:dropped @!state)))))
 
-(deftest drop-chunks-skip-the-flood-limit-and-other-connections
+(deftest drop-chunks
   (let [posted (atom [])
         sess (atom {:sid 0 :channel :current})
         msg "{\"t\":\"ev\",\"id\":0,\"ev\":\"filedrop\",\"value\":{\"p\":\"end\"}}"]
     (with-redefs [caution.session/post! (fn [_ what _] (swap! posted conj what))
-                  caution.session/allow-event? (fn [_] false)]
+                  caution.session/allow-event? (fn [_ _] false)]
       (session/receive! sess :current msg)
       (session/receive! sess :stale msg)
-      (session/receive! sess :current "{\"t\":\"ev\",\"id\":0,\"ev\":\"focus\",\"value\":true}"))
+      (session/receive! sess :current "{\"t\":\"ev\",\"id\":0,\"ev\":\"filedrag\",\"value\":true}"))
     (is (= ["event filedrop"] @posted)
-        "the current connection's chunk passes an empty bucket, a stale one and a flooded focus do not")))
+        "the current connection's chunk passes an empty bucket, a stale one and a flooded filedrag do not")))
 
 (deftest the-mount-carries-the-drop-cap
   (let [sent (atom [])
@@ -82,6 +82,12 @@
     (with-redefs [caution.session/send-json! (fn [_ msg] (swap! sent conj msg))]
       (#'caution.session/send-mount! sess))
     (is (= 1234 (get (first @sent) "fileCap")))))
+
+(deftest fractional-drop-cap
+  (let [s (session/new-session {:view (fn [_ _] [:panel {}]) :max-drop-bytes 1.5e6})]
+    (try
+      (is (= 1500000 (:max-drop-bytes @s)) "the client decodes fileCap as an integer")
+      (finally (c/close-session! s)))))
 
 (deftest queued-chunks-from-a-replaced-connection-are-skipped
   (let [latch (promise)

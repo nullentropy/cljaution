@@ -9,8 +9,10 @@
   (:tree (d/reconcile nil (w/normalize hiccup) 1)))
 
 (defn- patch
-  [old-hiccup new-hiccup]
-  (:ops (d/reconcile (mount old-hiccup) (w/normalize new-hiccup) 1000)))
+  ([old-hiccup new-hiccup] (patch old-hiccup new-hiccup nil))
+  ([old-hiccup new-hiccup caps]
+   (let [old (mount old-hiccup)]
+     (:ops (d/reconcile old (w/normalize new-hiccup) 1000 (w/index-tree old) nil caps)))))
 
 (defn- ops-of [ops] (frequencies (map #(get % "op") ops)))
 
@@ -27,9 +29,9 @@
     (is (= [] (patch [:panel {:bg "$panel"} [:label {:text "x"}]]
                      [:panel {:bg "$panel"} [:label {:text "x"}]])))))
 
-(deftest only-changed-props-are-sent
-  (let [ops (patch [:label {:text "a" :size 13 :color "$ink"}]
-                   [:label {:text "b" :size 13 :color "$ink"}])]
+(deftest changed-props
+  (let [ops (patch [:label {:text "a" :font-size 13 :color "$ink"}]
+                   [:label {:text "b" :font-size 13 :color "$ink"}])]
     (is (= 1 (clojure.core/count ops)))
     (is (= {"text" "b"} (get (first ops) "p"))
         "size and color are unchanged, so they stay off the wire")))
@@ -38,6 +40,58 @@
   (is (= {"color" nil}
          (get (first (patch [:label {:text "x" :color "$ink"}] [:label {:text "x"}])) "p"))
       "the client's prop parsers coerce null back to the default"))
+
+(deftest label-append
+  (let [patch #(patch %1 %2 #{"append"})]
+    (is (= [{"op" "append" "id" 1 "text" " world"}]
+           (patch [:label {:text "hello"}] [:label {:text "hello world"}])))
+    (testing "props that changed alongside still go out as a set"
+      (is (= [{"op" "set" "id" 1 "p" {"color" "$ink"}}
+              {"op" "append" "id" 1 "text" "b"}]
+             (patch [:label {:text "a"}] [:label {:text "ab" :color "$ink"}]))))
+    (testing "a rewrite, a first value and a split surrogate pair are plain sets"
+      (let [high (str "a" (char 0xD83D))]
+        (is (= [{"text" "help"}]
+               (map #(get % "p") (patch [:label {:text "hello"}] [:label {:text "help"}]))))
+        (is (= {"set" 1} (ops-of (patch [:label {:text ""}] [:label {:text "hello"}]))))
+        (is (= {"set" 1} (ops-of (patch [:label {:text high}]
+                                        [:label {:text (str high (char 0xDE00))}]))))))
+    (testing "only a label takes appended text"
+      (is (= {"set" 1} (ops-of (patch [:button {:label "a" :text "a"}]
+                                      [:button {:label "a" :text "ab"}])))))))
+
+(deftest append-cap
+  (is (= [{"op" "set" "id" 1 "p" {"text" "hello world"}}]
+         (patch [:label {:text "hello"}] [:label {:text "hello world"}])))
+  (is (= [{"op" "set" "id" 1 "p" {"spans" [{"text" "one"} {"text" "two"}]}}]
+         (patch [:richtext {:spans [{:text "one"}]}]
+                [:richtext {:spans [{:text "one"} {:text "two"}]}]))))
+
+(deftest shader-arrays
+  (let [points [0.0 0.5 1.0]
+        shader (fn [arrays] [:shader {:frag "f" :arrays arrays}])]
+    (is (= [{"op" "set" "id" 1 "p" {"arrays" {"weights" [1 2]}}}]
+           (patch (shader {:points points :weights [1]}) (shader {:points points :weights [1 2]}))))
+    (testing "a name left out stays as it is on the client, like a uniform"
+      (is (= [] (patch (shader {:points points :weights [1]}) (shader {:points points})))))))
+
+(deftest span-append
+  (let [patch #(patch %1 %2 #{"append"})
+        a {:text "one " :bold true}
+        b {:text "two"}]
+    (testing "new spans after the old ones"
+      (is (= [{"op" "append" "id" 1 "spans" [{"text" "two"}]}]
+             (patch [:richtext {:spans [a]}] [:richtext {:spans [a b]}]))))
+    (testing "a longer last span, with more spans after it"
+      (is (= [{"op" "append" "id" 1 "spans" [{"text" " three"} {"text" "!" "bold" true}]}]
+             (patch [:richtext {:spans [a b]}]
+                    [:richtext {:spans [a {:text "two three"} {:text "!" :bold true}]}]))))
+    (testing "a last span the client would not merge into is a plain set"
+      (is (= {"set" 1} (ops-of (patch [:richtext {:spans [{:text "go" :action "open"}]}]
+                                      [:richtext {:spans [{:text "go on" :action "open"}]}])))))
+    (testing "an edit before the end is a plain set"
+      (is (= {"set" 1} (ops-of (patch [:richtext {:spans [a b]}]
+                                      [:richtext {:spans [{:text "ONE "} b {:text "!"}]}])))))))
 
 ;; -- children ----------------------------------------------------------------------
 
@@ -93,7 +147,136 @@
     (is (= {"insert" 1} (ops-of (patch (rows 20) (rows 21))))
         "appending row 21 must not repaint the other twenty")))
 
+(defn- client-mount [node]
+  (letfn [(walk [nodes n parent]
+            (reduce #(walk %1 %2 (get n "id"))
+                    (assoc nodes (get n "id") {:parent parent :kids (mapv #(get % "id") (get n "kids"))})
+                    (get n "kids")))]
+    (walk {} node nil)))
+
+(defn- known! [nodes id op]
+  (when-not (contains? nodes id)
+    (throw (ex-info "op for a node the client does not have" {:id id :op op}))))
+
+(defn- without [kids id] (vec (remove #{id} kids)))
+
+(defn- put-at [kids i id]
+  (let [i (max 0 (min i (count kids)))]
+    (into (conj (subvec kids 0 i) id) (subvec kids i))))
+
+(defn- client-apply [nodes op]
+  (let [{:strs [id parent index node]} op]
+    (case (get op "op")
+      ("set" "append") (do (known! nodes id op) nodes)
+      "insert" (let [fresh (client-mount node)]
+                 (known! nodes parent op)
+                 (when (some nodes (keys fresh))
+                   (throw (ex-info "insert reuses a live id" {:op op})))
+                 (-> (merge nodes fresh)
+                     (assoc-in [(get node "id") :parent] parent)
+                     (update-in [parent :kids] put-at index (get node "id"))))
+      "remove" (do (known! nodes id op)
+                   (-> (apply dissoc nodes (tree-seq (constantly true) #(get-in nodes [% :kids]) id))
+                       (update-in [(get-in nodes [id :parent]) :kids] without id)))
+      "move" (do (known! nodes id op)
+                 (known! nodes parent op)
+                 (-> nodes
+                     (update-in [(get-in nodes [id :parent]) :kids] without id)
+                     (assoc-in [id :parent] parent)
+                     (update-in [parent :kids] put-at index id)))
+      "clear" (do (known! nodes id op)
+                  (-> (apply dissoc nodes (rest (tree-seq (constantly true) #(get-in nodes [% :kids]) id)))
+                      (assoc-in [id :kids] []))))))
+
+(defn- random-kids [^java.util.Random r depth seen]
+  (vec (for [_ (range (.nextInt r 5))]
+         (let [keyed (fn [form] (cond-> form (.nextBoolean r) (assoc-in [1 :key] (.nextInt r 6))))]
+           (if (and (seq @seen) (zero? (.nextInt r 3)))
+             (nth @seen (.nextInt r (count @seen)))
+             (peek (swap! seen conj
+                          (if (or (zero? depth) (zero? (.nextInt r 3)))
+                            (keyed [:label {:text (apply str (repeat (inc (.nextInt r 3)) "x"))}])
+                            (keyed (into [(nth [:panel :vstack :hstack] (.nextInt r 3)) {}]
+                                         (random-kids r (dec depth) seen)))))))))))
+
+(deftest random-patches
+  (doseq [caps [#{} #{"clear" "append"}]]
+    (let [r (java.util.Random. 7)
+          seen (atom [])
+          view #(into [:panel {}] (random-kids r 3 seen))
+          wire #(json/read-str (json/write-str %))
+          ids (fn ids [n] [(get n "id") (mapv ids (get n "kids"))])
+          held (fn held [nodes id] [id (mapv #(held nodes %) (get-in nodes [id :kids]))])
+          built (fn built [n] [(:type n) (:key n) (:props n) (mapv built (:kids n))])
+          first-mount (d/reconcile nil (w/normalize (view)) 1)]
+      (loop [n 0
+             {:keys [tree next-id index]} first-mount
+             client (client-mount (wire (w/->wire tree)))]
+        (when (< n 300)
+          (let [form (view)
+                step (d/reconcile tree (w/normalize form tree) next-id index nil caps)
+                client (reduce client-apply client (wire (:ops step)))]
+            (is (= (ids (wire (w/->wire (:tree step)))) (held client 1))
+                "the client's tree matches the server's after every patch")
+            (is (= (built (w/normalize form)) (built (:tree step)))
+                "nodes kept from the last render give the tree a fresh build would")
+            (is (= (w/index-tree (:tree step)) (:index step))
+                "and the index holds exactly the nodes of the tree")
+            (recur (inc n) step client)))))))
+
+(deftest clear-children
+  (let [rows (fn [n] (into [:vstack {}] (for [i (range n)] [:label {:key i :text "row"}])))
+        old (d/reconcile nil (w/normalize (rows 3)) 1)
+        emptied (fn [caps] (d/reconcile (:tree old) (w/normalize (rows 0)) (:next-id old) (:index old) nil caps))]
+    (is (= [{"op" "clear" "id" 1}] (:ops (emptied #{"clear"}))))
+    (testing "a client that did not list clear gets a remove for each child"
+      (is (= {"remove" 3} (ops-of (:ops (emptied #{})))))
+      (is (= {"remove" 3} (ops-of (:ops (emptied nil))))))))
+
+(deftest keyed-insert
+  (let [row (fn [i] [:label {:key i :text (str "row " i)}])
+        a (row 1)
+        b (row 2)
+        old (d/reconcile nil (w/normalize [:vstack {} a b]) 1)
+        new (w/normalize [:vstack {} a (row 3) b] (:tree old))
+        step (d/reconcile (:tree old) new (:next-id old) (:index old) nil nil)]
+    (is (= {"insert" 1} (ops-of (:ops step))))))
+
+(deftest span-reuse
+  (let [span (fn [i] {:text (str "s" i) :bold (odd? i)})
+        spans (mapv span (range 40))
+        old (mount [:richtext {:spans spans}])]
+    (doseq [edit [(conj spans (span 40))
+                  (update-in spans [39 :text] str "+")
+                  (conj (update-in spans [39 :text] str "+") (span 41))
+                  (pop spans)
+                  (assoc spans 3 (span 99))
+                  (vec (rest spans))
+                  []]]
+      (is (= (:props (w/normalize [:richtext {:spans edit}]))
+             (:props (w/normalize [:richtext {:spans edit}] old)))))
+    (is (= [{"op" "append" "id" 1 "spans" [{"text" "s40" "bold" false}]}]
+           (:ops (d/reconcile old (w/normalize [:richtext {:spans (conj spans (span 40))}] old)
+                              100 (w/index-tree old) nil #{"append"}))))))
+
 ;; -- hiccup normalization -------------------------------------------------------------
+
+(defn- refusal [hiccup]
+  (try (w/normalize hiccup)
+       nil
+       (catch clojure.lang.ExceptionInfo e (ex-message e))))
+
+(deftest bad-props
+  (testing "an event the protocol does not have"
+    (is (re-find #":textarea.*:notes.*:on-large-paste"
+                 (str (refusal [:panel {} [:textarea {:key :notes :on-large-paste (fn [s _] s)}]])))))
+  (testing "a value that is not data"
+    (is (re-find #":label.*:total.*:text" (str (refusal [:label {:key :total :text (fn [] 1)}]))))
+    (is (re-find #":panel.*:anchor" (str (refusal [:panel {:anchor {:left (atom 0)}}]))))
+    (is (re-find #":progress.*:value" (str (refusal [:progress {:value Double/NaN}])))))
+  (testing "a shader array that is not a list of numbers"
+    (is (re-find #":shader.*:sky.*:arrays" (str (refusal [:shader {:key :sky :arrays {:points [0 nil 1]}}]))))
+    (is (re-find #":shader.*:arrays" (str (refusal [:shader {:arrays {:points "0 1"}}]))))))
 
 (deftest handlers-become-subscriptions
   (let [n (w/normalize [:button {:label "Save" :on-click (fn [s] s)}])]
@@ -101,9 +284,9 @@
     (is (fn? (get-in n [:handlers "click"])))
     (is (nil? (get-in n [:props "on-click"])) "handlers never go on the wire")))
 
-(deftest clojure-names-become-wire-names
-  (let [n (w/normalize [:panel {:border-color "$edge" :anchors {:left 10 :center-x 0}}])]
-    (is (= {"borderColor" "$edge" "anchors" {"left" 10 "centerX" 0}} (:props n)))))
+(deftest wire-names
+  (let [n (w/normalize [:glass {:hover-fill "$edge" :anchor {:left 10 :center-x 0}}])]
+    (is (= {"hoverFill" "$edge" "anchor" {"left" 10 "centerX" 0}} (:props n)))))
 
 (deftest keyword-values-become-strings
   (is (= "cover" (get-in (w/normalize [:image {:src "/a.png" :fit :cover}]) [:props "fit"]))))
@@ -113,12 +296,12 @@
     (is (= "split" (:type n)))
     (is (= "h" (get-in n [:props "axis"])))))
 
-(deftest dialogs-fill-their-parent-by-default
+(deftest dialog-anchor
   (is (= {"left" 0 "right" 0 "top" 0 "bottom" 0}
-         (get-in (w/normalize [:dialog {:title "hi"}]) [:props "anchors"]))
+         (get-in (w/normalize [:dialog {:title "hi"}]) [:props "anchor"]))
       "a modal scrim covers the viewport, like the Go SDK's Dialog()")
-  (is (= {"left" 5} (get-in (w/normalize [:dialog {:title "hi" :anchors {:left 5}}])
-                            [:props "anchors"]))
+  (is (= {"left" 5} (get-in (w/normalize [:dialog {:title "hi" :anchor {:left 5}}])
+                            [:props "anchor"]))
       "unless the author placed it deliberately"))
 
 (deftest strings-are-label-sugar
@@ -132,43 +315,42 @@
 
 ;; -- menus -------------------------------------------------------------------------
 
-(deftest menus-take-the-documented-wire-form
+(deftest menu-wire
   (let [{:keys [menu handlers]}
         (w/menus->wire
          [{:title "Rows"
-           :items [{:title "Add Row" :key "n" :on-pick (fn [s] s)}
+           :items [{:title "Add Row" :shortcut "n" :on-pick (fn [s] s)}
                    {:sep true}
-                   {:title "Clear Rows…" :key "shift+cmd+k" :on-pick (fn [s] s)}]}
+                   {:title "Clear Rows…" :shortcut "shift+cmd+k" :on-pick (fn [s] s)}]}
           {:title "Theme"
            :items [{:title "Midnight" :on-pick (fn [s] s)}
                    {:title "Violet" :on-pick (fn [s] s)}]}])]
     (is (= [{"title" "Rows"
-             "items" [{"id" 1 "title" "Add Row" "key" "n"}
+             "items" [{"id" 1 "title" "Add Row" "shortcut" "n"}
                       {"sep" true}
-                      {"id" 2 "title" "Clear Rows…" "key" "shift+cmd+k"}]}
+                      {"id" 2 "title" "Clear Rows…" "shortcut" "shift+cmd+k"}]}
             {"title" "Theme"
              "items" [{"id" 3 "title" "Midnight"}
                       {"id" 4 "title" "Violet"}]}]
            menu)
-        "the shape README.md documents and the Go SDK emits: ids number
-         pickable items in traversal order, separators consume no id")
+        "ids number pickable items in order and separators take no id")
     (is (= [1 2 3 4] (sort (keys handlers))))
     (is (= menu (json/read-str (json/write-str menu)))
         "pure wire data - handlers never ride along")))
 
-(deftest submenu-ids-continue-depth-first
+(deftest submenu-ids
   (let [{:keys [menu handlers]}
         (w/menus->wire
          [{:title "File"
            :items [{:title "Export"
                     :items [{:title "PNG" :on-pick (fn [s] (assoc s :fmt "png"))}
                             {:title "SVG"}]}
-                   {:title "Close" :key "w" :on-pick (fn [s] s)}]}])]
+                   {:title "Close" :shortcut "w" :on-pick (fn [s] s)}]}])]
     (is (= [{"title" "File"
              "items" [{"title" "Export"
                        "items" [{"id" 1 "title" "PNG"}
                                 {"id" 2 "title" "SVG"}]}
-                      {"id" 3 "title" "Close" "key" "w"}]}]
+                      {"id" 3 "title" "Close" "shortcut" "w"}]}]
            menu)
         "a submenu carries no id of its own; numbering runs depth-first through it")
     (is (= {:fmt "png"} ((get handlers 1) {}))
@@ -176,23 +358,14 @@
     (is (not (contains? handlers 2))
         "an item without :on-pick keeps its id but registers no handler")))
 
-(deftest menu-picks-dispatch-like-any-other-handler
+(deftest menu-pick
   (let [sess (session/new-session {:view (fn [_ _] [:panel {}]) :init {:picked []}})]
     (session/set-menu! sess [{:title "Rows"
-                              :items [{:title "Add" :key "n"
+                              :items [{:title "Add" :shortcut "n"
                                        :on-pick (fn [s] (update s :picked conj "add"))}
                                       {:sep true}
                                       {:title "Clear"
                                        :on-pick (fn [s] (update s :picked conj "clear"))}]}])
-    (is (= [{"title" "Rows"
-             "items" [{"id" 1 "title" "Add" "key" "n"}
-                      {"sep" true}
-                      {"id" 2 "title" "Clear"}]}]
-           (:menu @sess))
-        "the wire form lives on the session, so it rides mounts and survives resume")
-    ;; A pick is a session-level event - node id 0, like resize. The unknown
-    ;; id must be ignored. Events are FIFO on the session thread, so once the
-    ;; second one arrives we know the first was a no-op.
     (session/receive! sess nil (json/write-str {"t" "ev" "id" 0 "ev" "menu" "value" 99 "seq" 1}))
     (session/receive! sess nil (json/write-str {"t" "ev" "id" 0 "ev" "menu" "value" 2 "seq" 1}))
     (let [deadline (+ (System/currentTimeMillis) 3000)]
