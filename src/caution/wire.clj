@@ -18,8 +18,13 @@
    :on-split-resize "split-resize"
    :on-context      "context"
    :on-nav          "nav"
+   :on-large-paste  "large-paste"
+   :on-height       "height"
+   :on-row-toggle   "row-toggle"
+   :on-pop-menu     "pop-menu"
    :on-term-input   "term-input"
    :on-term-mouse   "term-mouse"
+   :on-term-focus   "term-focus"
    :on-grid-size    "grid-size"
    :on-span-click   "span-click"
    :on-col-resize   "col-resize"
@@ -202,6 +207,9 @@
 
 (defn- subscriptions [handlers rows]
   (let [events (keys handlers)
+        events (if (contains? handlers "row-toggle")
+                 (distinct (replace {"row-toggle" "toggle"} events))
+                 events)
         events (if (next events) (vec (sort events)) (vec events))]
     (if (and rows (not (contains? handlers "visible-range")))
       (conj events "visible-range")

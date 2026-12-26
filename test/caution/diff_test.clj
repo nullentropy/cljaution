@@ -268,8 +268,8 @@
 
 (deftest bad-props
   (testing "an event the protocol does not have"
-    (is (re-find #":textarea.*:notes.*:on-large-paste"
-                 (str (refusal [:panel {} [:textarea {:key :notes :on-large-paste (fn [s _] s)}]])))))
+    (is (re-find #":textarea.*:notes.*:on-hover"
+                 (str (refusal [:panel {} [:textarea {:key :notes :on-hover (fn [s _] s)}]])))))
   (testing "a value that is not data"
     (is (re-find #":label.*:total.*:text" (str (refusal [:label {:key :total :text (fn [] 1)}]))))
     (is (re-find #":panel.*:anchor" (str (refusal [:panel {:anchor {:left (atom 0)}}]))))

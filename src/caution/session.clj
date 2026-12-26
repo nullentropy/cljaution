@@ -699,9 +699,34 @@
             [nil nil])
     [d nil]))
 
+(defn apply-paste
+  "One large-paste phase from field id against the paste being assembled.
+  Returns [next-paste text], where text is the whole paste once every byte
+  has arrived. Anything malformed, over the cap or from another field
+  discards the paste"
+  [p id v max-bytes]
+  (case (get v "p")
+    "start" (let [size (get v "size")]
+              [(when (and (number? size) (< 0 size) (<= size max-bytes))
+                 {:id id :size (long size) :buf (java.io.ByteArrayOutputStream.)})
+               nil])
+    "data" (let [b (try (.decode (java.util.Base64/getDecoder) (str (get v "b")))
+                        (catch IllegalArgumentException _ nil))]
+             (if (and p b (= id (:id p))
+                      (<= (+ (.size ^java.io.ByteArrayOutputStream (:buf p)) (alength ^bytes b))
+                          (:size p)))
+               (do (.write ^java.io.ByteArrayOutputStream (:buf p) ^bytes b) [p nil])
+               [nil nil]))
+    "end" (if (and p (= id (:id p)) (= (:size p) (.size ^java.io.ByteArrayOutputStream (:buf p))))
+            [nil (.toString ^java.io.ByteArrayOutputStream (:buf p) "UTF-8")]
+            [nil nil])
+    [p nil]))
+
 ;; -- event dispatch --------------------------------------------------------------
 
 (defrecord PassTab [state])
+
+(defrecord Insert [state text])
 
 (def ^:private echo-props
   "Events whose new value the client already shows: sync our copy of the tree
@@ -738,6 +763,24 @@
     (if (contains? known wire-key)
       (assoc value "key" (get known wire-key))
       value)))
+
+(defn- row-toggle!
+  "A tree's disclosure toggle -> (h state key expanded?), for an expandable
+  row the client holds"
+  [sess node id value]
+  (when-let [h (get-in node [:handlers "row-toggle"])]
+    (let [wire-key (get value "key")
+          meta (get-in @sess [:rows-cache id :meta])
+          at (first (keep-indexed (fn [i m] (when (= wire-key (get m "key")) i)) meta))
+          row (when at (nth meta at))]
+      (when (get row "k")
+        (let [expanded? (not (get row "x"))
+              k (get-in @sess [:row-keys id wire-key] wire-key)]
+          ;; flipped here so a second toggle queued before the next render
+          ;; reports the other direction
+          (swap! sess assoc-in [:rows-cache id :meta at]
+                 (if expanded? (assoc row "x" true) (dissoc row "x")))
+          (swap! (:!state @sess) (fn [s] (or (h s k expanded?) s))))))))
 
 (defn- window-report!
   [sess handler-key k invert? flag]
@@ -789,28 +832,43 @@
             (when w
               (swap! sess hold-rows id w false)
               (send-ops! sess [(rows-op id start false w)])))
-          (when-let [h (and (or (not= ev "grid-size")
-                                 (and (map? value)
-                                      (every? #(let [n (get value %)] (and (number? n) (pos? n)))
-                                              ["cols" "rows"])))
-                             (get (:handlers node) ev))]
-            (let [value (cond
-                          (and (= ev "pick") (map? value))
-                          (assoc value "target" (:key (get (:index @sess) (get value "target"))))
+          (do
+            (when (and (= ev "toggle") (map? value))
+              (row-toggle! sess node id value))
+            (when-let [h (and (or (not= ev "grid-size")
+                                   (and (map? value)
+                                        (every? #(let [n (get value %)] (and (number? n) (pos? n)))
+                                                ["cols" "rows"])))
+                               (or (not= ev "term-focus") (boolean? value))
+                               (get (:handlers node) ev))]
+              (let [value (cond
+                            (and (= ev "pick") (map? value))
+                            (assoc value "target" (:key (get (:index @sess) (get value "target"))))
 
-                          (= ev "context")
-                          (with-app-key sess id ev (context-pick msg))
+                            (#{"context" "pop-menu"} ev)
+                            (with-app-key sess id ev (context-pick msg))
 
-                          :else
-                          (with-app-key sess id ev value))
-                  passed (atom false)]
-              (swap! (:!state @sess)
-                     (fn [s] (let [s' (or (if (bare-events ev) (h s) (h s value)) s)]
-                               (reset! passed (instance? PassTab s'))
-                               (if (instance? PassTab s') (:state s') s'))))
-              (when (and (= ev "tab") @passed)
-                (send-ops! sess [{"op" "cmd" "id" id "cmd" "tabout"
-                                  "value" (if (get value "shift") "-1" "1")}])))))))))
+                            (= ev "large-paste")
+                            (let [[p text] (apply-paste (:paste @sess) id value (:max-drop-bytes @sess))]
+                              (swap! sess assoc :paste p)
+                              text)
+
+                            :else
+                            (with-app-key sess id ev value))
+                    result (atom nil)]
+                (when-not (and (= ev "large-paste") (nil? value))
+                  (swap! (:!state @sess)
+                         (fn [s] (let [s' (or (if (bare-events ev) (h s) (h s value)) s)]
+                                   (reset! result s')
+                                   (if (or (instance? PassTab s') (instance? Insert s')) (:state s') s'))))
+                  (let [r @result]
+                    (cond
+                      (and (= ev "tab") (instance? PassTab r))
+                      (send-ops! sess [{"op" "cmd" "id" id "cmd" "tabout"
+                                        "value" (if (get value "shift") "-1" "1")}])
+
+                      (and (= ev "large-paste") (instance? Insert r) (seq (:text r)))
+                      (send-ops! sess [{"op" "cmd" "id" id "cmd" "insert" "value" (:text r)}]))))))))))))
 
 ;; -- lifecycle ---------------------------------------------------------------------
 
@@ -995,12 +1053,12 @@
               bucket (event-bucket ev (get msg "value"))
               cost (+ queued-event-overhead (count raw))]
           (cond
-            (= "filedrop" ev)
+            (#{"filedrop" "large-paste"} ev)
             (let [n (count raw)
                   limit (+ (quot (* 4 (:max-drop-bytes @sess 0)) 3) (* 1024 1024))]
               (when (<= (+ n (:drop-queued @sess 0)) limit)
                 (swap! sess update :drop-queued (fnil + 0) n)
-                (post! sess "event filedrop"
+                (post! sess (str "event " ev)
                        (fn []
                          (swap! sess update :drop-queued - n)
                          (when (= ch (:channel @sess))

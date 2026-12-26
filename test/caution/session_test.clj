@@ -679,7 +679,7 @@
         works-then-breaks (session (fn [st _]
                                      [:panel {}
                                       [:label (cond-> {:key :l :text "ok"}
-                                                (:broken st) (assoc :on-large-paste identity))]]))
+                                                (:broken st) (assoc :on-hover identity))]]))
         never-works (session (fn [_ _] (throw (ex-info "no view" {}))))]
     (try
       (with-redefs [caution.session/send-json! (fn [_ msg] (swap! sent conj msg) true)
@@ -845,4 +845,78 @@
         (is (= 3.25 (:sky-at (c/state s)))))
       (is (thrown? clojure.lang.ExceptionInfo (c/set-clock {} :sky ##NaN))
           "the client would take NaN as seconds")
+      (finally (swap! s assoc :channel nil) (c/close-session! s)))))
+
+(deftest large-paste
+  (let [sent (atom [])
+        !state (atom {})
+        r (render-step nil 1 [:textarea {:on-large-paste (fn [s text] (c/insert-text (assoc s :pasted text) "[pasted]"))}])
+        sess (doto (session-shell r !state) (swap! assoc :seq 0 :max-drop-bytes 100))
+        id (:id (:tree r))
+        b64 #(.encodeToString (java.util.Base64/getEncoder) (.getBytes ^String % "UTF-8"))]
+    (with-redefs [caution.session/send-json! (fn [_ msg] (swap! sent conj msg))]
+      (doseq [v [{"p" "start" "size" 6} {"p" "data" "b" (b64 "abc")} {"p" "data" "b" (b64 "déf")}]]
+        (dispatch! sess {"id" id "ev" "large-paste" "value" v}))
+      (is (= {} @!state) "nothing reaches the handler before the end")
+      (dispatch! sess {"id" id "ev" "large-paste" "value" {"p" "end"}})
+      (is (= {} @!state) "a paste short of its declared size is dropped")
+      (doseq [v [{"p" "start" "size" 7} {"p" "data" "b" (b64 "abc")} {"p" "data" "b" (b64 "déf")} {"p" "end"}]]
+        (dispatch! sess {"id" id "ev" "large-paste" "value" v}))
+      (is (= {:pasted "abcdéf"} @!state))
+      (is (= [{"op" "cmd" "id" id "cmd" "insert" "value" "[pasted]"}] (get (first @sent) "ops"))))))
+
+(deftest height
+  (let [!state (atom {})
+        r (render-step nil 1 [:textarea {:on-height (fn [s h] (assoc s :h h))}])
+        sess (session-shell r !state)]
+    (is (= ["height"] (get-in r [:tree :props "on"])))
+    (dispatch! sess {"id" (:id (:tree r)) "ev" "height" "value" 84.5})
+    (is (= {:h 84.5} @!state))))
+
+(deftest term-focus
+  (let [!state (atom {})
+        r (render-step nil 1 [:termgrid {:on-term-focus (fn [s f] (assoc s :focused f))}])
+        sess (session-shell r !state)
+        id (:id (:tree r))]
+    (dispatch! sess {"id" id "ev" "term-focus" "value" "yes"})
+    (is (= {} @!state) "a value that is not a boolean is ignored")
+    (dispatch! sess {"id" id "ev" "term-focus" "value" false})
+    (is (= {:focused false} @!state))))
+
+(deftest pop-menu
+  (let [!state (atom {})
+        r (render-step nil 1 [:button {:label "More"
+                                       :pop-menu [{:id 1 :title "Copy"} {:id 2 :title "Delete"}]
+                                       :on-pop-menu (fn [s pick] (assoc s :pick pick))}])
+        sess (session-shell r !state)]
+    (is (= ["pop-menu"] (get-in r [:tree :props "on"])))
+    (dispatch! sess {"id" (:id (:tree r)) "ev" "pop-menu" "value" 2})
+    (is (= {:pick {"id" 2}} @!state))))
+
+(deftest row-toggle
+  (let [items [{:key :src :cells ["src"] :kids [{:key 42 :cells ["main.clj"]}]}]
+        s (caution.session/new-session
+           {:init {:open #{:src} :toggles []}
+            :view (fn [st _]
+                    [:panel {}
+                     [:tree {:key :files
+                             :columns [{:key "n" :title "Name"}]
+                             :row-count (c/tree-row-count items (:open st))
+                             :rows (fn [st start end] (c/tree-rows items (:open st) start end))
+                             :on-row-toggle (fn [st k expanded?]
+                                              (-> st
+                                                  (update :toggles conj [k expanded?])
+                                                  (update :open (if expanded? conj disj) k)))}]])})
+        tree-id #(:id (first (:kids (:tree @s))))]
+    (try
+      (with-redefs [caution.session/send-json! (fn [_ _] true)
+                    caution.session/post! (fn [_ _ f] (f))]
+        (caution.session/open! s :ch nil)
+        (is (= ["toggle" "visible-range"] (get-in @s [:tree :kids 0 :props "on"])))
+        (dispatch! s {"id" (tree-id) "ev" "visible-range" "value" {"start" 0 "end" 9}})
+        (dispatch! s {"id" (tree-id) "ev" "toggle" "value" {"key" "42"}})
+        (dispatch! s {"id" (tree-id) "ev" "toggle" "value" {"key" "src"}})
+        (dispatch! s {"id" (tree-id) "ev" "toggle" "value" {"key" "src"}})
+        (is (= [[:src false] [:src true]] (:toggles (c/state s)))
+            "a leaf does not toggle, and the key comes back as the app wrote it"))
       (finally (swap! s assoc :channel nil) (c/close-session! s)))))

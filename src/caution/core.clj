@@ -168,6 +168,12 @@
   [state]
   (session/->PassTab state))
 
+(defn insert-text
+  "Return this from an :on-large-paste handler to type text into the field at
+  its caret, in place of the paste the field refused"
+  [state text]
+  (session/->Insert state text))
+
 (defn clear-value
   "Force-clear a text field even while the user is editing it.
       (-> state (assoc :note \"\") (clear-value :composer))"
