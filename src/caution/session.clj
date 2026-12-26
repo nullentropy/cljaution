@@ -1,5 +1,6 @@
 (ns caution.session
   (:require [caution.diff :as d]
+            [caution.fonts :as fonts]
             [caution.wire :as w]
             [clojure.data.json :as json]
             [clojure.string :as str]
@@ -17,9 +18,12 @@
            [org.httpkit.server AsyncChannel HttpServer ServerAtta WSDecoder]))
 
 (defonce ^:private registry (atom {}))      ; token -> session
+
 (defonce ^:private sid-counter (atom 0))
+
 (defonce ^:private ^ScheduledExecutorService timer
   (Executors/newSingleThreadScheduledExecutor))
+
 (defonce ^:private ^ExecutorService workers
   (Executors/newCachedThreadPool
    (reify ThreadFactory
@@ -29,10 +33,8 @@
 (defn- log [& args] (apply println "caution:" args))
 
 (def ^:private debug?
-  "CAUTION_DEBUG=1 logs every outgoing message"
+  "True when CAUTION_DEBUG is set. Logs every outgoing message."
   (some? (System/getenv "CAUTION_DEBUG")))
-
-;; -- protocol output -----------------------------------------------------------
 
 (declare close!)
 
@@ -140,10 +142,21 @@
 (defn- clock-cmd? [op]
   (and (= "cmd" (get op "op")) (= "clock" (get op "cmd"))))
 
-(declare drop-sent-cookies!)
+(declare drop-sent-cookies! end-capture! post!)
+
+(defn- mount-capture
+  [sess {:keys [capture-fn capture-at caps]}]
+  (when capture-fn
+    (if (contains? caps "capture")
+      capture-at
+      (post! sess "capture"
+             (fn [] (when (= capture-at (:capture-at @sess)) (end-capture! sess "")))))))
 
 (defn- send-mount! [sess]
-  (let [m (swap! sess update :seq inc)
+  (let [[old m] (swap-vals! sess (fn [m] (cond-> (update m :seq inc)
+                                           (:win m) (assoc-in [:win :frame-ask] false))))
+        capture (mount-capture sess m)
+        [zoom ui mono] [(:zoom m 1.0) (get-in m [:text-scale 0] 1.0) (get-in m [:text-scale 1] 1.0)]
         focus (some->> (:focus-key m) (key-id (:tree m)))
         bundle (when-let [version (:bundle-version m)] (version))
         root (w/->wire (:tree m) (:echoes m))]
@@ -161,6 +174,10 @@
                        (:menu m)     (assoc "menu" (:menu m))
                        (:title m)    (assoc "title" (:title m))
                        (:motion m)   (assoc "motion" (name (:motion m)))
+                       (not= 1.0 (double zoom)) (assoc "zoom" zoom)
+                       (or (not= 1.0 (double ui)) (not= 1.0 (double mono))) (assoc "textScale" [ui mono])
+                       (integer? capture) (assoc "capture" capture)
+                       (get-in old [:win :frame-ask]) (assoc "frame" (get-in m [:win :frame]))
                        (seq (:cookies m)) (assoc "cookies" (:cookies m))
                        (:shortcuts m) (assoc "shortcuts" (:shortcuts m))
                        (:font-roles m) (assoc "fonts" (:font-roles m))
@@ -186,8 +203,6 @@
       (note-older-client! sess "arrays" arrays-note #(some sends-arrays? ops))
       (note-older-client! sess "clock" "the shader clock command" #(some clock-cmd? ops))
       (send-json! sess {"t" "patch" "seq" (:seq m) "ops" (vec ops)}))))
-
-;; -- rows (virtualized tables) --------------------------------------------------
 
 (def ^:private max-row-window 4096)
 
@@ -243,8 +258,6 @@
       (swap! sess hold-rows id w true)
       (send-ops! sess [(rows-op id start true w)]))))
 
-;; -- render loop -----------------------------------------------------------------
-
 (declare crash-dialog schedule-render!)
 
 (defn- report!
@@ -266,7 +279,8 @@
   (let [{:keys [view tree]} @sess
         last-built (app-part tree)]
     (try
-      (w/normalize (view state sess) last-built)
+      (binding [w/*caps* (or (:caps @sess) #{})]
+        (w/normalize (view state sess) last-built))
       (catch Throwable t
         (report! sess "the view" t)
         (or last-built (w/normalize [:panel {}]))))))
@@ -335,44 +349,38 @@
              (reset! (:dirty @sess) false)
              (render! sess)))))
 
-;; -- public session API ------------------------------------------------------------
-
 (defn state
-  "Current app state."
+  "The current app state."
   [sess] @(:!state @sess))
 
 (defn swap-state!
-  "Queue f onto the session's state. It applies on the session's own thread
-  after the event handler or render running there, so the new state shows up
-  after this returns"
+  "Applies f to the session state on the session's thread and re-renders. The
+  new state shows up in the next render or handler."
   [sess f & args]
   (post! sess "swap-state" (fn [] (apply swap! (:!state @sess) f args)))
   nil)
 
 (defn set-theme!
-  "Push design tokens (a map of token name -> color string)"
+  "Sets the color tokens, a map of token name to color string."
   [sess tokens]
   (swap! sess assoc :theme tokens)
   (push-ops! sess [{"op" "theme" "tokens" tokens}])
   nil)
 
 (defn set-metrics!
-  "Push metric tokens (a map of token name -> logical-px number)"
+  "Sets the metric tokens, a map of token name to a number in logical px."
   [sess tokens]
   (swap! sess assoc :metrics tokens)
   (push-ops! sess [{"op" "metrics" "metrics" tokens}])
   nil)
 
 (defn set-motion!
-  "How much decorative motion the client plays (the insert fade, the reflow
-  slide, the theme crossfade): :system follows the OS reduce-motion
-  preference and is the default, :full and :reduced override it"
+  "Sets decorative motion to :system, :full or :reduced. :system follows the OS
+  setting and is the default."
   [sess motion]
   (swap! sess assoc :motion motion)
   (push-ops! sess [{"op" "motion" "motion" (name motion)}])
   nil)
-
-;; -- cookies -----------------------------------------------------------------------
 
 (defn- drop-sent-cookies! [sess n]
   (swap! sess update :cookies #(vec (drop n %))))
@@ -400,10 +408,9 @@
         same-site (str "; SameSite=" (str/capitalize (kname same-site)))))))
 
 (defn set-cookie!
-  "Store a cookie on the client, kept by the browser or in a per-app file
-  natively and sent on every later connection, so the next session's
-  (request sess) and :authorize see it. c is {:name :value :max-age :path
-  :domain :secure :same-site}, a negative :max-age deletes. Path defaults to /"
+  "Stores cookie c on the client, sent on every later connection. c is
+  {:name :value :max-age :path :domain :secure :same-site}. A negative
+  :max-age deletes it. :path defaults to /."
   [sess c]
   (if-let [raw (set-cookie-str c)]
     (do (swap! sess update :cookies (fnil conj []) raw)
@@ -412,14 +419,14 @@
   nil)
 
 (defn set-title!
-  "Name the window: the browser tab's title, the native titlebar."
+  "Sets the window title."
   [sess title]
   (swap! sess assoc :title title)
   (push-ops! sess [{"op" "title" "title" title}])
   nil)
 
 (defn preload!
-  "Warm the client's resource caches ahead of first use"
+  "Loads images into the client's cache before first use."
   [sess & srcs]
   (let [known (set (:preloads @sess))
         fresh (vec (remove known srcs))]
@@ -429,8 +436,7 @@
   nil)
 
 (defn add-font!
-  "Register font files under a family name, by URL or data: URI. The client
-  loads them and text set in that family uses them"
+  "Registers font files under a family, by URL or data: URI."
   [sess family & srcs]
   (let [known (set (some #(when (= family (get % "family")) (get % "srcs")) (:fonts @sess)))
         fresh (vec (distinct (remove known srcs)))]
@@ -446,8 +452,8 @@
   nil)
 
 (defn set-fonts!
-  "Choose the families for UI text and monospace text, and the families tried
-  in order for characters those lack"
+  "Sets the UI family, the mono family and the fallback families tried in
+  order."
   [sess ui mono & fallback]
   (let [roles {"ui" ui "mono" mono "fallback" (vec fallback)}]
     (swap! sess assoc :font-roles roles)
@@ -455,16 +461,15 @@
   nil)
 
 (defn set-sounds!
-  "Set the gesture table: token -> WAV source, fired by the client at the
-  moment of the gesture. Tokens are press, toggle, select, open, close and
-  type; the ones left out are silent"
+  "Sets the gesture sounds, a map of token to WAV source. Tokens are press,
+  toggle, select, open, close and type."
   [sess tokens]
   (swap! sess assoc :sounds tokens)
   (push-ops! sess [{"op" "sounds" "tokens" tokens}])
   nil)
 
 (defn preload-sounds!
-  "Decode WAV sources on the client ahead of their first play!"
+  "Decodes WAV sources on the client before their first play!."
   [sess & srcs]
   (let [known (set (:sound-preloads @sess))
         fresh (vec (remove known srcs))]
@@ -474,14 +479,14 @@
   nil)
 
 (defn play!
-  "Play a WAV once on the client, by URL or data: URI. Fire and forget: a
-  browser drops sounds until the user has clicked or typed in the page"
+  "Plays a WAV once on the client, by URL or data: URI. A browser drops sounds
+  until the user has clicked or typed."
   [sess src]
   (push-ops! sess [{"op" "play" "src" src}])
   nil)
 
 (defn loop!
-  "Play src on repeat until stop!"
+  "Plays src on repeat until stop!."
   [sess src]
   (when-not (some #{src} (:loops @sess))
     (swap! sess update :loops (fnil conj []) src)
@@ -489,14 +494,14 @@
   nil)
 
 (defn stop!
-  "Stop every playing instance of src, looping or not"
+  "Stops every playing instance of src."
   [sess src]
   (swap! sess update :loops (fn [ls] (vec (remove #{src} ls))))
   (push-ops! sess [{"op" "stop" "src" src}])
   nil)
 
 (defn stop-all!
-  "Stop every sound"
+  "Stops every sound."
   [sess]
   (swap! sess assoc :loops nil)
   (push-ops! sess [{"op" "stop"}])
@@ -511,58 +516,56 @@
   nil)
 
 (defn set-aux!
-  "Handle the mouse's extra buttons, 4 (back) and 5 (forward), where f is
-  (fn [state button]). Both terminals swallow the press whether or not an app
-  takes it, so the browser never navigates its history out from under it"
+  "Sets the handler for mouse buttons 4 and 5, (fn [state button]). The client
+  never navigates on them."
   [sess f]
   (swap! sess assoc :aux-handler f)
   nil)
 
 (defn set-fullscreen!
-  "Handle the window entering and leaving the system's own fullscreen, where f
-  is (fn [state on?]). A custom titlebar usually wants to restyle there, since
-  fullscreen has no traffic lights to leave room for"
+  "Sets the handler for entering and leaving system fullscreen,
+  (fn [state on?])."
   [sess f]
   (swap! sess assoc :fullscreen-handler f)
   nil)
 
 (defn fullscreen?
-  "Whether the window is in the system's own fullscreen, as last reported"
+  "True when the window was last reported in system fullscreen."
   [sess] (boolean (:fullscreen @sess)))
 
 (defn set-focus!
-  "Handle the client window gaining and losing focus, where f is
-  (fn [state focused?]). A hidden browser tab counts as unfocused"
+  "Sets the handler for the window gaining and losing focus,
+  (fn [state focused?]). A hidden browser tab counts as unfocused."
   [sess f]
   (swap! sess assoc :focus-handler f)
   nil)
 
 (defn focused?
-  "Last known client window focus, true until the client says otherwise"
+  "The last reported window focus. True until the client says otherwise."
   [sess] (not (:unfocused @sess false)))
 
 (defn set-visible!
-  "Handle the native window becoming visible or hidden (another space, under
-  other windows, minimized), where f is (fn [state visible?])"
+  "Sets the handler for the native window being shown or hidden,
+  (fn [state visible?])."
   [sess f]
   (swap! sess assoc :visible-handler f)
   nil)
 
 (defn visible?
-  "Last known window visibility, true until the client says otherwise"
+  "The last reported window visibility. True until the client says otherwise."
   [sess] (not (:hidden @sess false)))
 
 (defn set-file-drop!
-  "Handle files dropped onto the window, where f is (fn [state files x y]).
-  files are {:name :type :data} with :data a byte array, and x, y the drop
-  point in logical px. f runs once per drop, after every byte has arrived"
+  "Sets the handler for files dropped on the window, (fn [state files x y]).
+  Each file is {:name :type :data} with :data a byte array. Runs once per drop
+  after every byte has arrived."
   [sess f]
   (swap! sess assoc :file-drop-handler f)
   nil)
 
 (defn set-file-drag!
-  "Handle a file drag entering and leaving the window, where f is
-  (fn [state over?]). over? is false again when the drop lands"
+  "Sets the handler for a file drag entering and leaving the window,
+  (fn [state over?]). over? is false again when the drop lands."
   [sess f]
   (swap! sess assoc :file-drag-handler f)
   nil)
@@ -583,8 +586,8 @@
     out))
 
 (defn save-file!
-  "Hand the client a file to save: the browser downloads it, the native
-  terminal writes it to the Downloads folder"
+  "Sends a file for the client to save. The browser downloads it and the native
+  terminal writes it to Downloads."
   [sess name ^bytes data]
   (when (< max-save-bytes (alength data))
     (throw (ex-info (format "caution: a save of %d bytes is over the limit of %d"
@@ -598,14 +601,13 @@
   nil)
 
 (defn write-clipboard!
-  "Put text on the client's clipboard"
+  "Puts text on the client's clipboard."
   [sess text]
   (push-ops! sess [{"op" "clipboard" "text" text}])
   nil)
 
 (defn set-menu!
-  "Replace the session's menu bar (a vector of menu maps; see
-  caution.core/set-menu! for the shape)"
+  "Replaces the menu bar. See caution.core/set-menu! for the shape."
   [sess menus]
   (let [{:keys [menu handlers]} (w/menus->wire menus)]
     (swap! sess assoc :menu menu :menu-handlers handlers)
@@ -613,27 +615,27 @@
   nil)
 
 (defn identity-of
-  "Whatever :authorize returned for the connection that opened this session"
+  "What :authorize returned for the connection that opened this session."
   [sess] (:identity @sess))
 
 (defn request
-  "The HTTP request that opened the session (cookies, headers, remote addr)"
+  "The HTTP request that opened the session."
   [sess] (:request @sess))
 
 (defn viewport
-  "The client's last reported window size in logical px, as [w h]"
+  "The client's last reported window size as [w h] in logical px."
   [sess] [(:vw @sess) (:vh @sess)])
 
 (defn closed?
-  "True while no client is attached (may still be within the resume grace)"
+  "True while no client is attached."
   [sess] (:closed @sess false))
 
 (defn alive?
-  "False once the session has expired"
+  "False once the session has expired."
   [sess] (not (:expired @sess false)))
 
 (defn rerender-all!
-  "Re-render every live session against its current state"
+  "Re-renders every live session against its current state. Returns the count."
   []
   (let [sessions (vals @registry)]
     (doseq [sess sessions] (schedule-render! sess))
@@ -677,9 +679,9 @@
         {:x (num-or-0 (get v "x")) :y (num-or-0 (get v "y")) :files (second files)}))))
 
 (defn apply-drop
-  "One filedrop phase against the drop being assembled. Returns
-  [next-drop done], where done is {:files :x :y} once every byte of a drop
-  has arrived. Anything malformed or over the cap discards the drop"
+  "Applies one filedrop phase to the drop being assembled. Returns
+  [next-drop done]. done is {:files :x :y} once every byte has arrived.
+  Malformed or oversized input discards the drop."
   [d v max-bytes]
   (case (get v "p")
     "start" [(drop-start v max-bytes) nil]
@@ -700,10 +702,10 @@
     [d nil]))
 
 (defn apply-paste
-  "One large-paste phase from field id against the paste being assembled.
-  Returns [next-paste text], where text is the whole paste once every byte
-  has arrived. Anything malformed, over the cap or from another field
-  discards the paste"
+  "Applies one large-paste phase from field id to the paste being assembled.
+  Returns [next-paste text]. text is the whole paste once every byte has
+  arrived. Malformed or oversized input, or input from another field, discards
+  the paste."
   [p id v max-bytes]
   (case (get v "p")
     "start" (let [size (get v "size")]
@@ -722,15 +724,15 @@
             [nil nil])
     [p nil]))
 
-;; -- event dispatch --------------------------------------------------------------
+(declare close-session! note-frame!)
 
 (defrecord PassTab [state])
 
 (defrecord Insert [state text])
 
 (def ^:private echo-props
-  "Events whose new value the client already shows: sync our copy of the tree
-  quietly so the next diff doesn't patch it back."
+  "Props to update in the server's copy of the tree for events whose value the
+  client already shows."
   {"toggle"       (fn [v] {"checked" v})
    "input"        (fn [v] {"value" v})
    "commit"       (fn [v] {"value" v})
@@ -741,11 +743,13 @@
                             {"selectedKey" (get v "key")}
                             {"selected" v}))
    "split-resize" (fn [v] {"pos" v})
+   "playing"      (fn [v] {"playing" (boolean v)})
+   "muted"        (fn [v] {"muted" (boolean v)})
    "tab"          (fn [v] {"value" (get v "value")})
    "sort"         (fn [v] {"sortBy" {"key" (get v "key")
                                      "dir" (if (get v "asc") "asc" "desc")}})})
 
-(def ^:private bare-events #{"click" "dismiss"})
+(def ^:private bare-events #{"click" "dismiss" "ended"})
 
 (def ^:private row-events #{"toggle" "row-select" "row-activate" "cell-activate" "context"})
 
@@ -765,8 +769,8 @@
       value)))
 
 (defn- row-toggle!
-  "A tree's disclosure toggle -> (h state key expanded?), for an expandable
-  row the client holds"
+  "Calls the row-toggle handler (h state key expanded?) for an expandable row
+  the client holds."
   [sess node id value]
   (when-let [h (get-in node [:handlers "row-toggle"])]
     (let [wire-key (get value "key")
@@ -811,6 +815,13 @@
         "fullscreen" (window-report! sess :fullscreen-handler :fullscreen false (boolean value))
         "focus"  (window-report! sess :focus-handler :unfocused true (not value))
         "visible" (window-report! sess :visible-handler :hidden true (not value))
+        "capture" (let [id (when (map? value) (get value "id"))]
+                    (when (and (number? id) (:capture-fn @sess) (== id (:capture-at @sess)))
+                      (end-capture! sess (or (w/combo (get value "chord")) ""))))
+        "frame" (when (and (:win @sess) (map? value))
+                  (note-frame! sess value))
+        "window-closed" (when-let [c (some #(when (= value (get-in @% [:win :token])) %) (:windows @sess))]
+                          (close-session! c))
         "filedrag" (when-let [h (:file-drag-handler @sess)]
                      (swap! (:!state @sess) (fn [s] (or (h s (boolean value)) s))))
         "filedrop" (when (map? value)
@@ -870,13 +881,9 @@
                       (and (= ev "large-paste") (instance? Insert r) (seq (:text r)))
                       (send-ops! sess [{"op" "cmd" "id" id "cmd" "insert" "value" (:text r)}]))))))))))))
 
-;; -- lifecycle ---------------------------------------------------------------------
-
 (defn open!
-  "Bind a fresh or resumed session to a channel and (re)mount from the current
-  tree. client-seq is the last seq the resuming client applied (nil for fresh
-  connections): when it still matches ours, nothing changed while the client
-  was away"
+  "Binds a session to a channel and mounts it. Sends a resume instead when
+  client-seq matches the session's seq."
   ([sess ch client-seq] (open! sess ch client-seq nil))
   ([sess ch client-seq caps]
    (let [[bound? replaced]
@@ -897,6 +904,9 @@
                   (if (and tree client-seq (= client-seq seq))
                     (do (send-json! sess {"t" "resume" "seq" seq})
                         (flush-cookies! sess) ; set while the client was away
+                        (when (get-in @sess [:win :frame-ask])
+                          (swap! sess assoc-in [:win :frame-ask] false)
+                          (send-ops! sess [{"op" "frame" "frame" (get-in @sess [:win :frame])}]))
                         (when stale (render! sess)))
                     (let [{:keys [cmd-ops]} (when (or stale (nil? tree)) (rebuild! sess))]
                       (send-mount! sess)
@@ -904,6 +914,8 @@
                       (swap! sess assoc :rows-cache {})
                       (refresh-rows! sess))))))
        true))))
+
+(defonce ^:private pending-windows (atom {}))
 
 (defn- expire!
   [sess disconnect]
@@ -919,6 +931,13 @@
     (when (var? (:view @sess))
       (remove-watch (:view @sess)
                     (keyword "caution.session" (str "reload-" (:sid @sess)))))
+    (when-let [{:keys [token opener on-close]} (:win @sess)]
+      (swap! pending-windows dissoc token)
+      (swap! opener update :windows (fn [ws] (vec (remove #{sess} ws))))
+      (remove-watch (:!state @opener) (keyword "caution.session" (str "window-" (:sid @sess))))
+      (when on-close
+        (post! opener "window close" (fn [] (swap! (:!state @opener) (fn [s] (or (on-close s) s)))))))
+    (run! close-session! (:windows @sess))
     (when-let [on-close (:on-close @sess)]
       (try (on-close sess) (catch Throwable t (log "on-close threw:" (.getMessage t)))))))
 
@@ -934,9 +953,10 @@
         (log (format "session %d disconnected - resumable for %dms" (:sid @sess) grace))))))
 
 (defn close-session!
-  "End the session now. The client reconnects into a fresh session and a
-  fresh mount"
+  "Ends the session now. The client reconnects into a new session."
   [sess]
+  (when (and (:win @sess) (:channel @sess))
+    (send-ops! sess [{"op" "window" "value" "quit"}]))
   (let [ch (locking sess
              (let [{:keys [channel expiry]} @sess]
                (some-> ^Future expiry (.cancel false))
@@ -954,13 +974,17 @@
        (contains? old :caution.core/cmds)
        (= new (dissoc old :caution.core/cmds))))
 
+(defn- new-token [instance]
+  (cond->> (str (java.util.UUID/randomUUID))
+    (seq instance) (str instance ".")))
+
 (defn new-session
   [{:keys [view init identity request vw vh on-mount on-close resume-grace-ms
-           instance max-drop-bytes bundle-version]}]
+           instance max-drop-bytes bundle-version extra]}]
   (let [!state (atom (if (fn? init) (init) (or init {})))
-        sess (atom {:sid      (swap! sid-counter inc)
-                    :token    (cond->> (str (java.util.UUID/randomUUID))
-                                (seq instance) (str instance "."))
+        sess (atom (merge
+                    {:sid      (swap! sid-counter inc)
+                    :token    (new-token instance)
                     :max-drop-bytes (if (and max-drop-bytes (not (zero? max-drop-bytes)))
                                       (long max-drop-bytes)
                                       (* 32 1024 1024))
@@ -981,7 +1005,8 @@
                     :seq      0
                     :dirty    (atom false)
                     :tasks    (ConcurrentLinkedQueue.)
-                    :waiting  (AtomicInteger.)})]
+                    :waiting  (AtomicInteger.)}
+                    extra))]
     (add-watch !state ::render (fn [_ _ old new]
                                  (when-not (or (= old new) (only-commands-taken? old new))
                                    (schedule-render! sess))))
@@ -1001,7 +1026,7 @@
 
 (def ^:private stream-events
   #{"input" "height" "col-resize" "split-resize" "visible-range" "drag" "rdrag"
-    "wheel" "resize" "filedrag" "bounds"})
+    "wheel" "resize" "filedrag" "bounds" "frame"})
 
 (def ^:private pointer-kinds #{"motion" "drag" "wheel"})
 
@@ -1012,7 +1037,8 @@
     (when (stream-events ev) :events)))
 
 (defn- allow-event?
-  "Token bucket: burst 240, refill 120/s"
+  "Takes a token from the bucket, which holds 240 and refills at 120 per
+  second. Returns false when it is empty."
   [sess bucket]
   (let [now (System/nanoTime)
         {:keys [tokens last]} (get-in @sess [:buckets bucket])
@@ -1075,6 +1101,208 @@
       (hang-up! sess ch "the client sent a frame that is not a protocol message"))))
 
 (defn resumable?
-  "A resume token only re-adopts a session minted for the same identity."
+  "True when sess is live and belongs to identity."
   [sess identity]
   (and sess (not (:expired @sess)) (= (:identity @sess) identity)))
+
+(defn- mounted? [sess] (some? (:tree @sess)))
+
+(defn- client-has?
+  [sess cap what]
+  (or (contains? (:caps @sess) cap)
+      (do (when-not (contains? (:noted @sess) cap)
+            (swap! sess update :noted (fnil conj #{}) cap)
+            (log (format "session %d: this client lacks the %s capability, so %s does nothing there"
+                         (:sid @sess) cap what)))
+          false)))
+
+(defn- scale [f lo hi]
+  (if (and (number? f) (not (Double/isNaN (double f))))
+    (min (max (double f) lo) hi)
+    1.0))
+
+(defn zoom
+  "The zoom the client draws the UI at, 1 by default."
+  [sess] (double (:zoom @sess 1.0)))
+
+(defn set-zoom!
+  "Scales the whole UI on the client, clamped to 0.25..4."
+  [sess f]
+  (let [f (scale f 0.25 4.0)]
+    (when (not= f (zoom sess))
+      (swap! sess assoc :zoom f)
+      (when (and (mounted? sess) (client-has? sess "zoom" "set-zoom!"))
+        (push-ops! sess [{"op" "zoom" "zoom" f}]))))
+  nil)
+
+(defn text-scale
+  "The text scale as [ui mono]. Mono text is scaled by both."
+  [sess]
+  (let [[ui mono] (:text-scale @sess)]
+    [(double (or ui 1.0)) (double (or mono 1.0))]))
+
+(defn set-text-scale!
+  "Scales UI text by ui and mono text by ui * mono, each clamped to 0.25..4."
+  [sess ui mono]
+  (let [scales [(scale ui 0.25 4.0) (scale mono 0.25 4.0)]]
+    (when (not= scales (text-scale sess))
+      (swap! sess assoc :text-scale scales)
+      (when (and (mounted? sess) (client-has? sess "textscale" "set-text-scale!"))
+        (push-ops! sess [{"op" "text-scale" "scale" scales}]))))
+  nil)
+
+(defn- end-capture!
+  [sess chord]
+  (let [[old] (swap-vals! sess dissoc :capture-fn)]
+    (when-let [f (:capture-fn old)]
+      (swap! (:!state @sess) (fn [s] (or (f s chord) s))))))
+
+(defn capture-shortcut!
+  "Captures the next key chord and calls f with it, like \"cmd+shift+k\". f is
+  (fn [state chord]). chord is \"\" when the capture ends without one. Returns a
+  fn that cancels the capture without calling f."
+  [sess f]
+  (let [id (:capture-id (swap! sess update :capture-id (fnil inc 0)))]
+    (post! sess "capture"
+           (fn []
+             (end-capture! sess "")
+             (swap! sess assoc :capture-fn f :capture-at id)
+             (when (mounted? sess)
+               (if (client-has? sess "capture" "capture-shortcut!")
+                 (send-ops! sess [{"op" "capture" "id" id}])
+                 (end-capture! sess "")))))
+    (fn []
+      (post! sess "capture"
+             (fn []
+               (when (and (= id (:capture-at @sess)) (:capture-fn @sess))
+                 (swap! sess dissoc :capture-fn)
+                 (when (and (mounted? sess) (contains? (:caps @sess) "capture"))
+                   (send-ops! sess [{"op" "capture" "id" 0}])))))
+      nil)))
+
+(defn add-font-data!
+  "Registers font bytes under a family and serves them at /fonts/<sha256>."
+  [sess family & data]
+  (apply add-font! sess family (map #(str "/fonts/" (fonts/font-key %)) data)))
+
+(defn- add-faces!
+  [sess family srcs]
+  (when (and (:caps @sess) (some #(str/includes? % "#") srcs))
+    (client-has? sess "fontfaces" "a font collection"))
+  (apply add-font! sess family srcs))
+
+(defn add-font-file!
+  "Registers font files from disk under a family. A collection adds its faces
+  named family, or all its faces when none match."
+  [sess family & paths]
+  (add-faces! sess family (into [] (mapcat #(fonts/file-faces % family true)) paths)))
+
+(defn add-installed-font!
+  "Registers a font family installed on this Mac, by name. Throws when it is
+  not installed."
+  [sess family]
+  (let [paths (fonts/installed-paths family)
+        srcs (some (fn [or-all] (not-empty (into [] (mapcat #(fonts/file-faces % family or-all)) paths)))
+                   [false true])]
+    (when-not srcs
+      (throw (ex-info (format "caution: no installed font family %s" (pr-str family)) {:family family})))
+    (add-faces! sess family srcs)))
+
+(defrecord Window [session])
+
+(defn- token-instance [token]
+  (let [i (some-> token (str/index-of "."))]
+    (when (and i (pos? i)) (subs token 0 i))))
+
+(defn open-window!
+  "Opens another client window with its own session. opts are :view, :init,
+  :on-mount, :title and the frame :x :y :w :h. The window also re-renders when
+  the opener's state changes. Throws when the client cannot open windows or is
+  disconnected. Returns a Window."
+  [sess {:keys [title x y w h view init on-mount]}]
+  (let [m @sess]
+    (when-not (contains? (:caps m) "windows")
+      (throw (ex-info "caution: the client cannot open windows" {:reason :no-windows})))
+    (when (or (:expired m) (nil? (:channel m)))
+      (throw (ex-info "caution: the session is disconnected" {:reason :disconnected})))
+    (when-not view
+      (throw (ex-info "caution: a window needs a :view" {:reason :no-view})))
+    (let [instance (token-instance (:token m))
+          frame (mapv #(long (or % 0)) [x y w h])
+          token (new-token instance)
+          child (new-session {:view view :init init :identity (:identity m) :request (:request m)
+                              :vw (:vw m) :vh (:vh m) :on-mount on-mount :resume-grace-ms (:grace-ms m)
+                              :instance instance :max-drop-bytes (:max-drop-bytes m)
+                              :bundle-version (:bundle-version m)
+                              :extra (cond-> (assoc (select-keys m [:theme :metrics :motion :zoom :text-scale
+                                                                    :font-roles :fonts])
+                                                    :win {:token token :opener sess :frame frame})
+                                       (seq title) (assoc :title title))})]
+      (add-watch (:!state m) (keyword "caution.session" (str "window-" (:sid @child)))
+                 (fn [_ _ old new]
+                   (when-not (or (= old new) (only-commands-taken? old new))
+                     (schedule-render! child))))
+      (swap! sess update :windows (fnil conj []) child)
+      (swap! pending-windows assoc token child)
+      (push-ops! sess [(cond-> {"op" "open-window" "token" token "frame" frame}
+                         (seq title) (assoc "title" title))])
+      (.schedule timer ^Runnable (fn [] (expire! child 0)) (long (:grace-ms m)) TimeUnit/MILLISECONDS)
+      (->Window child))))
+
+(defn claim-window
+  "The window session waiting for token, or nil. Ends the window when identity
+  does not match."
+  [token identity]
+  (let [[old] (swap-vals! pending-windows dissoc token)]
+    (when-let [c (get old token)]
+      (if (= identity (:identity @c))
+        c
+        (do (log (format "session %d window denied - identity mismatch"
+                         (:sid @(get-in @c [:win :opener]))))
+            (close-session! c)
+            nil)))))
+
+(defn window-session [w] (:session w))
+
+(defn close-window!
+  "Closes the window and ends its session."
+  [w] (close-session! (:session w)))
+
+(defn on-window-close!
+  "Sets f to run on the opener's state when the window closes. f is
+  (fn [state])."
+  [w f]
+  (swap! (:session w) assoc-in [:win :on-close] f)
+  nil)
+
+(defn on-window-frame!
+  "Sets f to run on the opener's state when the window moves or resizes. f is
+  (fn [state x y w h])."
+  [w f]
+  (swap! (:session w) assoc-in [:win :on-frame] f)
+  nil)
+
+(defn window-frame
+  "The window's last known frame as [x y w h]."
+  [w] (get-in @(:session w) [:win :frame]))
+
+(defn set-window-frame!
+  "Moves and resizes the window."
+  [w x y width height]
+  (let [c (:session w)
+        frame (mapv long [x y width height])]
+    (swap! c assoc-in [:win :frame] frame)
+    (if (and (:channel @c) (mounted? c))
+      (push-ops! c [{"op" "frame" "frame" frame}])
+      (swap! c assoc-in [:win :frame-ask] true)))
+  nil)
+
+(defn- note-frame!
+  [sess v]
+  (let [f (mapv #(long (num-or-0 (get v %))) ["x" "y" "w" "h"])
+        {:keys [frame opener on-frame]} (:win @sess)]
+    (when (not= f frame)
+      (swap! sess assoc-in [:win :frame] f)
+      (when on-frame
+        (post! opener "window frame"
+               (fn [] (swap! (:!state @opener) (fn [s] (or (apply on-frame s f) s)))))))))

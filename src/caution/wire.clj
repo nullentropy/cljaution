@@ -1,5 +1,6 @@
 (ns caution.wire
-  (:require [clojure.string :as str])
+  (:require [caution.video :as video]
+            [clojure.string :as str])
   (:import [java.util Iterator]
            [java.util.concurrent ConcurrentHashMap]))
 
@@ -36,7 +37,18 @@
    :on-wheel        "wheel"
    :on-right-pick   "rpick"
    :on-right-drag-to "rdrag"
-   :on-right-drop   "rdrop"})
+   :on-right-drop   "rdrop"
+   :on-ready        "ready"
+   :on-time         "time"
+   :on-ended        "ended"
+   :on-error        "error"
+   :on-playing      "playing"
+   :on-muted        "muted"})
+
+(def ^:dynamic *caps*
+  "The connected client's capabilities. Props the client lacks the capability
+  for are left out."
+  #{})
 
 (defn kebab->camel
   [s]
@@ -130,6 +142,12 @@
   (try
     (cond
       (identical? k :arrays) (arrays-value v was was-wire)
+      (identical? k :headers) (reduce-kv (fn [m hk hv]
+                                           (if (or (nil? hv) (= "" hv))
+                                             m
+                                             (assoc m (if (keyword? hk) (name hk) (str hk)) (str hv))))
+                                         {}
+                                         v)
       (and (coll? v) (some? was-wire)) (continued-value v was was-wire)
       :else (prop-value v))
     (catch Exception e
@@ -171,26 +189,48 @@
              attrs))
 
 (def ^:private tag-aliases
-  "Sugar for widget types that the protocol distinguishes by a prop."
+  "Tags that map to a widget type plus a prop."
   {:hsplit {:type "split" :props {"axis" "h"}}
    :vsplit {:type "split" :props {"axis" "v"}}})
 
 (def ^:private fill-anchors
   {"left" 0 "right" 0 "top" 0 "bottom" 0})
 
+(def ^:private fits #{"contain" "cover" "fill"})
+
+(defn- video-props
+  [form props]
+  (let [fit (get props "fit")
+        volume (get props "volume")
+        src (get props "src")]
+    (when (and (some? fit) (not (fits fit)))
+      (throw (ex-info (format "caution: %s has fit %s, not one of contain, cover or fill" (describe form) (pr-str fit))
+                      {:form form :prop :fit})))
+    (cond-> props
+      (number? volume) (assoc "volume" (min (max volume 0) 1))
+      (video/absolute? src) (assoc "proxy" (video/route! src (get props "headers")))
+      (not (contains? *caps* "videoheaders")) (dissoc "headers"))))
+
 (defn- type-defaults
-  [type props]
-  (if (and (= type "dialog")
-           (not (contains? props "anchor"))
-           (not (contains? props "frame")))
+  [form type props]
+  (cond
+    (and (= type "dialog")
+         (not (contains? props "anchor"))
+         (not (contains? props "frame")))
     (assoc props "anchor" fill-anchors)
-    props))
+
+    (= type "video") (video-props form props)
+
+    :else props))
+
+(def ^:private keep-state (fn [s _] s))
+
+(def ^:private owned-events
+  {"video" {"playing" keep-state "muted" keep-state}})
 
 (defn- selection-context
-  "Selection menu items -> [wire-items handler]. Items are
-  {:title _ :on-pick (fn [state start end])} or {:sep true}, numbered 1.. in
-  order like menu items, and the client sends back the id with the selection's
-  start and end"
+  "Turns selection menu items into [wire-items handler]. Items are
+  {:title :on-pick (fn [state start end])} or {:sep true}."
   [items]
   (let [[specs picks] (reduce (fn [[specs picks] {:keys [title sep on-pick]}]
                                 (if sep
@@ -241,14 +281,14 @@
         alias (tag-aliases tag)
         type (or (:type alias) (name tag))
         [sel-specs sel-handler] (some-> (:selection-context attrs) selection-context)
-        handlers (cond-> (handlers-of attrs)
+        handlers (cond-> (merge (owned-events type) (handlers-of attrs))
                    sel-handler (assoc "selection-context" sel-handler))
         rows (:rows attrs)
         k (:key attrs)
         subs (subscriptions handlers rows)
         props (cond-> (wire-props form attrs (:props alias {}) prev)
                 sel-specs (assoc "selectionContext" sel-specs))
-        props (cond-> (type-defaults type props)
+        props (cond-> (type-defaults form type props)
                 (contains? props "selectedKey") (update "selectedKey" str)
                 (seq subs) (assoc "on" subs))]
     (cond-> {:type type
@@ -260,7 +300,7 @@
       rows (assoc :rows rows))))
 
 (defn normalize
-  "Hiccup vector -> internal node. Strings are sugar for a label's text."
+  "Turns a hiccup vector into an internal node. A string is a label's text."
   ([form] (normalize form nil))
   ([form prev]
    (cond
@@ -277,7 +317,7 @@
      (throw (ex-info "caution: not a widget form" {:form form})))))
 
 (defn ->wire
-  "Internal node (with :id) -> the JSON shape the client inflates"
+  "Turns an internal node into the JSON the client reads."
   ([node] (->wire node nil))
   ([node echoes]
    (let [props (if-let [echo (get echoes (:id node))]
@@ -288,15 +328,13 @@
        (seq (:kids node)) (assoc "kids" (mapv #(->wire % echoes) (:kids node)))))))
 
 (defn index-tree
-  "Flat id -> node map, for event dispatch and rows lookups"
+  "A map of id to node for every node in the tree."
   [node]
   (into {(:id node) node} (map index-tree) (:kids node)))
 
-;; -- menus ---------------------------------------------------------------------
-
 (defn- menu-items->wire
-  "Menu items -> [wire-items next-id handlers], numbering pickable items
-  depth-first at their position"
+  "Turns menu items into [wire-items next-id handlers], numbering pickable
+  items depth first."
   [items next-id handlers]
   (reduce
    (fn [[out next-id handlers] {:keys [title shortcut sep items on-pick]}]
@@ -318,14 +356,8 @@
    items))
 
 (defn menus->wire
-  "Menu-bar data -> {:menu wire :handlers {id (fn [state])}}.
-
-  A menu is {:title _ :items [...]}; an item is a pickable
-  {:title _ :shortcut _ :on-pick f}, a separator {:sep true}, or a submenu
-  {:title _ :items [...]}. Pickable items are numbered 1.. in traversal
-  order. That id is what the client sends back as a session-level menu
-  event and :on-pick handlers are lifted out of the wire form into the
-  id-keyed map, like :on-* props are lifted out of hiccup."
+  "Turns menu bar data into {:menu wire :handlers {id (fn [state])}}. Pickable
+  items are numbered from 1 in order."
   [menus]
   (let [[wire _ handlers]
         (reduce (fn [[out next-id handlers] {:keys [title items]}]
@@ -334,3 +366,33 @@
                 [[] 0 {}]
                 menus)]
     {:menu wire :handlers handlers}))
+
+(def ^:private combo-aliases
+  {"esc" "escape" "return" "enter" "spacebar" "space" "arrowup" "up"
+   "arrowdown" "down" "arrowleft" "left" "arrowright" "right"})
+
+(defn combo
+  "The chord in caution's spelling, like \"cmd+shift+k\", or nil when spec names
+  no key or two keys."
+  [spec]
+  (let [parts (vec (str/split (str/lower-case (str spec)) #"\+" -1))
+        n (count parts)
+        parts (if (and (<= 2 n) (= "" (parts (dec n))) (= "" (parts (- n 2))))
+                (conj (subvec parts 0 (- n 2)) "+")
+                parts)
+        mods (reduce (fn [acc part]
+                       (let [part (if (and (not= "" part) (str/blank? part)) "space" (str/trim part))]
+                         (case part
+                           ("cmd" "command" "meta" "super") (assoc acc :meta true)
+                           ("ctrl" "control") (assoc acc :ctrl true)
+                           ("alt" "opt" "option") (assoc acc :alt true)
+                           "shift" (assoc acc :shift true)
+                           "" (reduced nil)
+                           (if (:key acc)
+                             (reduced nil)
+                             (assoc acc :key (combo-aliases part part))))))
+                     {}
+                     parts)]
+    (when-let [k (:key mods)]
+      (str (when (:meta mods) "cmd+") (when (:ctrl mods) "ctrl+")
+           (when (:alt mods) "alt+") (when (:shift mods) "shift+") k))))

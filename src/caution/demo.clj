@@ -1,18 +1,19 @@
 (ns caution.demo
   (:require [caution.core :as c]
+            [clojure.java.io :as io]
             [clojure.string :as str])
   (:import [java.time LocalTime]
            [java.time.format DateTimeFormatter])
   (:gen-class))
 
-;; -- data -------------------------------------------------------------------------
-
 (def ^:private firsts
   ["Ada" "Grace" "Alan" "Edsger" "Barbara" "Donald" "Ken" "Dennis" "Bjarne"
    "Guido" "Linus" "Margaret"])
+
 (def ^:private lasts
   ["Lovelace" "Hopper" "Turing" "Dijkstra" "Liskov" "Knuth" "Thompson"
    "Ritchie" "Stroustrup" "Rossum" "Torvalds" "Hamilton"])
+
 (def ^:private roles ["Engineer" "Designer" "Manager" "Analyst" "Support" "Ops"])
 
 (def employees
@@ -117,12 +118,12 @@ vec4 effect(vec2 uv) {
   (-> state (update :events inc) (assoc :rows [] :row-n 0 :confirm? false)))
 
 (defn open-confirm
-  "Raise the clear-rows confirmation"
+  "Opens the clear-rows confirmation."
   [state]
   (-> state (update :events inc) (assoc :confirm? true)))
 
 (defn apply-theme
-  "A state transition that switches to theme i"
+  "Returns a handler that switches to theme i."
   [session i]
   (fn [state]
     (c/set-theme! session (themes (nth theme-names i)))
@@ -136,13 +137,13 @@ vec4 effect(vec2 uv) {
         (assoc :prefix v' :mirror (format "server sees: %s (committed)" (pr-str v')))
         (cond-> (not= v' v) (c/override-value :prefix)))))
 
-;; -- view: state -> hiccup ------------------------------------------------------------
-
 (defn- dot [x color]
   [:panel {:frame [x 14 12 12] :bg color :radius 6}])
 
 (defn- dim [text]
   [:label {:text text :font-size 13 :color "$inkDim"}])
+
+(declare open-second-window)
 
 (defn- window
   [{:keys [count auto prefix mirror] :as state} session]
@@ -159,7 +160,8 @@ vec4 effect(vec2 uv) {
       [:button {:label "−" :on-click (bump -1)}]
       [:button {:label "+" :primary true :on-click (bump 1)}]
       [:button {:label "Add row" :on-click add-row}]
-      [:button {:label "Clear rows…" :on-click open-confirm}]]]
+      [:button {:label "Clear rows…" :on-click open-confirm}]
+      [:button {:label "Window" :on-click (open-second-window session)}]]]
     [:panel {:dock "fill" :clips true}
      [:label {:text (str count) :font-size 28 :weight 600 :anchor {:left 24 :top 20}}]
      [:label {:text "this number lives in Clojure: the view is a pure function of state"
@@ -270,15 +272,52 @@ vec4 effect(vec2 uv) {
        [:button {:label "Cancel" :on-click (fn [s] (assoc s :confirm? false))}]
        [:button {:label "Clear rows" :primary true :on-click clear-rows}]]])])
 
-;; -- wiring -----------------------------------------------------------------------------
+(def ^:private clip (io/file "../caution/examples/video/clip.mp4"))
+
+(defn- second-window
+  [opener]
+  (fn [{:keys [playing muted status clock] :as s} _]
+    [:panel {}
+     [:vstack {:gap 12 :anchor {:left 20 :top 20 :right 20}}
+      [:label {:text (str "count " (:count (c/state opener)) ", shared with the first window")
+               :font-size 18 :weight 600}]
+      [:button {:label "+" :primary true :on-click (fn [s] (c/swap-state! opener (bump 1)) s)}]
+      (if (.isFile clip)
+        [:video {:key :clip :src "/clip.mp4" :radius 10 :width 480 :height 270
+                 :playing playing :muted muted
+                 :on-ready (fn [s {:strs [width height duration]}]
+                             (assoc s :status (format "%dx%d, %.1f s" (long width) (long height) (double duration))))
+                 :on-time (fn [s t] (assoc s :clock (format "%.2f s" (double t))))
+                 :on-ended (fn [s] (assoc s :status "ended" :playing false))
+                 :on-error (fn [s m] (assoc s :status (str "error: " m)))
+                 :on-playing (fn [s on] (assoc s :playing on :status (str "playing: " on)))}]
+        (dim (str "no video: " clip " is missing")))
+      [:hstack {:gap 8}
+       [:button {:label "Play" :on-click (fn [s] (assoc s :playing true))}]
+       [:button {:label "Pause" :on-click (fn [s] (assoc s :playing false))}]
+       [:button {:label "Restart" :on-click (fn [s] (c/seek s :clip 0))}]
+       [:button {:label (if muted "Unmute" "Mute") :on-click (fn [s] (update s :muted not))}]
+       (dim status)
+       (dim clock)]]]))
+
+(defn- open-second-window
+  [session]
+  (fn [state]
+    (try
+      (-> (c/open-window! session {:title "Second window" :w 560 :h 460
+                                   :init {:playing false :muted false :status "loading" :clock ""}
+                                   :view (second-window session)})
+          (c/on-window-close! (fn [s] (assoc s :mirror "second window closed"))))
+      (assoc state :mirror "second window opened")
+      (catch clojure.lang.ExceptionInfo e
+        (assoc state :mirror (.getMessage e))))))
 
 (defn- now-str []
   (.format (LocalTime/now) (DateTimeFormatter/ofPattern "HH:mm:ss")))
 
 (defn- on-mount
-  "Record who connected, install the menu bar, then start the clock. Server
-  push: a background thread nudges state once a second; the view re-renders
-  and only the changed labels are patched."
+  "Records who connected, sets the menu bar and starts a clock that updates
+  state once a second."
   [session]
   (c/swap-state! session assoc :who (str (c/identity-of session)))
   (c/set-menu! session
@@ -289,7 +328,9 @@ vec4 effect(vec2 uv) {
                 {:title "Theme"
                  :items (vec (map-indexed (fn [i title]
                                             {:title title :on-pick (apply-theme session i)})
-                                          theme-names))}])
+                                          theme-names))}
+                {:title "Window"
+                 :items [{:title "Open Second Window" :on-pick (open-second-window session)}]}])
   (future
     (loop []
       (Thread/sleep 1000)
@@ -300,7 +341,7 @@ vec4 effect(vec2 uv) {
         (recur)))))
 
 (defn- avatar-png
-  "A generated PNG so the demo has an image without shipping binary assets."
+  "A generated PNG for the demo's avatar."
   []
   (let [size 128
         center (/ size 2.0)
@@ -337,7 +378,10 @@ vec4 effect(vec2 uv) {
                                 (re-find #"user=([^;]+)")
                                 second)
                        "anonymous"))
-      :routes {"/assets/avatar.png"
+      :routes {"/clip.mp4"
+               (fn [_] (when (.isFile clip)
+                         {:status 200 :headers {"Content-Type" "video/mp4"} :body clip}))
+               "/assets/avatar.png"
                (fn [_] {:status 200
                         :headers {"Content-Type" "image/png"
                                   "Cache-Control" "public, max-age=3600"}

@@ -1,5 +1,7 @@
 (ns caution.server
-  (:require [caution.session :as sess]
+  (:require [caution.fonts :as fonts]
+            [caution.session :as sess]
+            [caution.video :as video]
             [clojure.data.json :as json]
             [clojure.java.io :as io]
             [clojure.string :as str]
@@ -24,8 +26,7 @@
        "<script type=\"module\" src=\"/app.js" (some->> version (str "?v=")) "\"></script></body></html>\n"))
 
 (defn host-page-handler
-  "The page that boots the browser terminal. Route \"/\" to your own handler
-  to gate the page load, then hand off to this"
+  "Ring handler for the host page that boots the browser terminal."
   [req]
   {:status 200
    :headers {"Content-Type" "text/html; charset=utf-8"
@@ -42,11 +43,11 @@
         (str/split (or (:query-string req) "") #"&")))
 
 (defn resume-instance
-  "The instance a reconnecting client's session belongs to, from the resume
-  token in its request, or nil. A load balancer can route on it so a resume
-  reaches the process that holds the session"
+  "The instance in a reconnecting client's resume or window token, or nil. A
+  load balancer can route on it."
   [req]
-  (let [token (get (query-params req) "resume")
+  (let [params (query-params req)
+        token (or (get params "resume") (get params "window"))
         i (some-> token (str/index-of "."))]
     (when (and i (pos? i)) (subs token 0 i))))
 
@@ -62,8 +63,6 @@
       (seq allowed) (boolean (some #{origin} allowed))
       :else (= (some-> origin (str/replace #"^https?://" ""))
                (get-in req [:headers "host"])))))
-
-;; -- the terminal bundle ------------------------------------------------------------
 
 (defn- read-bytes ^bytes [source]
   (with-open [in (io/input-stream source)
@@ -148,11 +147,9 @@
                   :body (ByteArrayInputStream. (if gzip? wasm-gz @wasm))}))
     no-bundle))
 
-;; -- websocket ------------------------------------------------------------------------
-
 (defn- deny
-  "A browser can't see the status of a failed upgrade, so a plain 403 reads
-  as an outage it retries forever. Upgrade, say why, hang up"
+  "Upgrades the connection, sends denied and closes it. A browser cannot read
+  the status of a failed upgrade."
   [req]
   (hk/as-channel req
     {:on-open (fn [ch]
@@ -182,6 +179,19 @@
             (println (format "caution: session %d client asked for a remount: %s"
                              (:sid @resumed) remount-reason)))
           resumed)
+      (if-let [token (get params "window")]
+        (let [c (sess/claim-window token identity)]
+          (when c
+            (swap! c merge (cond-> {:request (dissoc req :async-channel ::bundle)}
+                             (some-> (num-param params "vw") pos?)
+                             (assoc :vw (num-param params "vw") :vh (num-param params "vh")))))
+          (if (and c (sess/open! c ch nil caps))
+            (do (println (format "caution: session %d connected as a window of session %d"
+                                 (:sid @c) (:sid @(get-in @c [:win :opener]))))
+                c)
+            (do (hk/send! ch (json/write-str {"t" "denied"}))
+                (hk/close ch)
+                nil)))
       (let [s (sess/new-session {:view view :init init :identity identity
                                  :bundle-version (fn [] (:version (bundle)))
                                  :request (dissoc req :async-channel ::bundle)
@@ -195,7 +205,7 @@
           (println (format "caution: session %d replaces one the client gave up on: %s"
                            (:sid @s) remount-reason)))
         (sess/open! s ch nil caps)
-        s))))
+        s)))))
 
 (defn- ws-handler [{:keys [authorize allowed-origins] :as opts} req]
   (cond
@@ -224,8 +234,6 @@
              :on-close   (fn [ch _status]
                            (when (realized? bound)
                              (some-> @bound (sess/close! ch))))}))))))
-
-;; -- routing ------------------------------------------------------------------------
 
 (def ^:private content-types
   {"css" "text/css; charset=utf-8" "gif" "image/gif" "html" "text/html; charset=utf-8"
@@ -262,6 +270,14 @@
             {:status 304 :headers headers}
             {:status 200 :headers headers :body f}))))))
 
+(defn- font-handler [req]
+  (if-let [data (fonts/font-bytes (subs (:uri req) (count "/fonts/")))]
+    {:status 200
+     :headers {"Content-Type" (fonts/font-type data)
+               "Cache-Control" "public, max-age=31536000, immutable"}
+     :body (ByteArrayInputStream. data)}
+    {:status 404 :headers {"Content-Type" "text/plain"} :body "not found"}))
+
 (defn- make-handler [{:keys [routes static app-js] :as opts}]
   (let [bundle (bundle-source app-js)
         opts (assoc opts :bundle bundle)
@@ -271,6 +287,9 @@
             req (assoc req ::bundle (bundle))]
         (or (when-let [h (get routes uri)] (h req))
             (some (fn [[prefix h]] (when (str/starts-with? uri prefix) (h req))) statics)
+            (cond
+              (str/starts-with? uri "/fonts/") (font-handler req)
+              (str/starts-with? uri video/proxy-path) (video/relay-handler req))
             (case uri
               "/"       (host-page-handler req)
               "/app.js" (app-js-handler req)
@@ -279,17 +298,8 @@
               {:status 404 :headers {"Content-Type" "text/plain"} :body "not found"}))))))
 
 (defn serve
-  "Run a caution app.
-
-    (serve {:port 8787
-            :init (fn [] {:count 0})        ; initial per-session state
-            :view (fn [state session] ...)  ; pure: state -> hiccup tree
-            :authorize (fn [req] identity)  ; optional; throw to reject
-            :resume-grace-ms 60000
-            :routes {\"/health\" (fn [_] {:status 200 :body \"ok\"})}
-            :static {\"/assets/\" \"assets\"}})
-
-  Returns a zero-arg fn that stops the server."
+  "Runs a caution app. Returns a zero-arg fn that stops the server. See
+  caution.core/serve for the options."
   [{:keys [port app-js] :or {port 8787 app-js "../caution/dist/app.js"} :as opts}]
   (let [opts (assoc opts :app-js app-js)
         ;; :max-ws is http-kit's per-frame size limit. A file drop chunk is

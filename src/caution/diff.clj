@@ -189,9 +189,9 @@
       (index! patch (assoc new :id id :kids (reconcile-kids patch id (:kids old) (:kids new)))))))
 
 (defn reconcile
-  "old tree (with ids, or nil) + new normalized tree -> {:tree :ops :next-id}.
-  A root whose type or key changed can't be patched in place, so the caller
-  gets :remount? and sends a fresh mount instead."
+  "Diffs a new normalized tree against the old one, which may be nil. Returns
+  {:tree :ops :next-id :index :remount?}. :remount? is true when the root's
+  type or key changed."
   ([old new next-id]
    (reconcile old new next-id (if old (w/index-tree old) {}) nil nil))
   ([old new next-id index echoes caps]

@@ -22,8 +22,6 @@
         {:keys [tree]} (d/reconcile old (w/normalize new-hiccup) 1000)]
     (mapv #(get-in % [:props "text"]) (:kids tree))))
 
-;; -- props -------------------------------------------------------------------------
-
 (deftest identical-trees-produce-no-ops
   (testing "an unchanged view costs nothing on the wire"
     (is (= [] (patch [:panel {:bg "$panel"} [:label {:text "x"}]]
@@ -92,8 +90,6 @@
     (testing "an edit before the end is a plain set"
       (is (= {"set" 1} (ops-of (patch [:richtext {:spans [a b]}]
                                       [:richtext {:spans [{:text "ONE "} b {:text "!"}]}])))))))
-
-;; -- children ----------------------------------------------------------------------
 
 (deftest append-emits-one-insert
   (is (= {"insert" 1}
@@ -259,8 +255,6 @@
            (:ops (d/reconcile old (w/normalize [:richtext {:spans (conj spans (span 40))}] old)
                               100 (w/index-tree old) nil #{"append"}))))))
 
-;; -- hiccup normalization -------------------------------------------------------------
-
 (defn- refusal [hiccup]
   (try (w/normalize hiccup)
        nil
@@ -312,8 +306,6 @@
   (is (= ["visible-range"]
          (get-in (w/normalize [:table {:row-count 10 :rows (fn [_ _ _] [])}])
                  [:props "on"]))))
-
-;; -- menus -------------------------------------------------------------------------
 
 (deftest menu-wire
   (let [{:keys [menu handlers]}

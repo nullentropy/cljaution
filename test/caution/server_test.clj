@@ -10,8 +10,11 @@
            [java.util.concurrent LinkedBlockingQueue TimeUnit]))
 
 (def ^:private grace-ms 1000)
+
 (def ^:private port (with-open [s (ServerSocket. 0)] (.getLocalPort s)))
+
 (def ^:private mounts (atom 0))
+
 (def ^:private closes (atom {}))
 
 (defn- view [state _]
