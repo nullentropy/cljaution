@@ -4,3 +4,4 @@
 .lsp/
 .*.swp
 .*.swo
+target/

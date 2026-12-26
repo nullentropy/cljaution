@@ -5,4 +5,7 @@
  :aliases
  {:demo {:main-opts ["-m" "caution.demo"]}
   :test {:extra-paths ["test"]
-         :main-opts ["-m" "caution.test-runner"]}}}
+         :main-opts ["-m" "caution.test-runner"]}
+  :build {:deps {io.github.clojure/tools.build {:git/tag "v0.10.14" :git/sha "1176afd"}
+                 slipset/deps-deploy {:mvn/version "0.2.5"}}
+          :ns-default build}}}
